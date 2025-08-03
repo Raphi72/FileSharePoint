@@ -36,7 +36,7 @@ class FileShareServer:
     def __init__(self, port=5000, use_https=False):
         self.app = Flask(__name__)
         self.app.secret_key = os.environ.get("SESSION_SECRET", "temporary_secret_key_for_sessions")
-        self.socketio = SocketIO(self.app, cors_allowed_origins="*", async_mode='eventlet')
+        self.socketio = SocketIO(self.app, cors_allowed_origins="*", async_mode='threading')
         self.port = port
         self.use_https = use_https
         self.upload_folder = tempfile.mkdtemp(prefix='file_share_')
@@ -198,43 +198,54 @@ class FileShareServer:
             if 'username' not in session:
                 return jsonify({'error': 'Non connecté'}), 401
             
-            if 'file' not in request.files:
+            uploaded_files = []
+            errors = []
+            
+            # Gérer l'upload multiple
+            files = request.files.getlist('files')
+            if not files or all(f.filename == '' for f in files):
                 return jsonify({'error': 'Aucun fichier sélectionné'}), 400
             
-            file = request.files['file']
-            if file.filename == '':
-                return jsonify({'error': 'Aucun fichier sélectionné'}), 400
+            for file in files:
+                if file and file.filename and file.filename != '':
+                    try:
+                        filename = secure_filename(file.filename)
+                        if not filename:
+                            errors.append(f"Nom invalide: {file.filename}")
+                            continue
+                        
+                        # Éviter les conflits de noms
+                        counter = 1
+                        original_filename = filename
+                        while os.path.exists(os.path.join(self.upload_folder, filename)):
+                            name, ext = os.path.splitext(original_filename)
+                            filename = f"{name}_{counter}{ext}"
+                            counter += 1
+                        
+                        filepath = os.path.join(self.upload_folder, filename)
+                        file.save(filepath)
+                        
+                        self.file_owners[filename] = session['username']
+                        uploaded_files.append(filename)
+                        self.log_info(f"📁 Fichier uploadé: {filename} par {session['username']}")
+                        
+                    except Exception as e:
+                        errors.append(f"Erreur {file.filename}: {str(e)}")
             
-            if file and file.filename:
-                filename = secure_filename(file.filename)
-                if not filename:
-                    return jsonify({'error': 'Nom de fichier invalide'}), 400
-                
-                # Éviter les conflits de noms
-                counter = 1
-                original_filename = filename
-                while os.path.exists(os.path.join(self.upload_folder, filename)):
-                    name, ext = os.path.splitext(original_filename)
-                    filename = f"{name}_{counter}{ext}"
-                    counter += 1
-                
-                filepath = os.path.join(self.upload_folder, filename)
-                file.save(filepath)
-                
-                self.file_owners[filename] = session['username']
-                self.log_info(f"📁 Fichier uploadé: {filename} par {session['username']}")
-                
+            if uploaded_files:
                 # Notifier tous les clients
-                self.socketio.emit('file_uploaded', {
-                    'filename': filename,
+                self.socketio.emit('files_uploaded', {
+                    'files': uploaded_files,
                     'uploader': session['username'],
-                    'size': os.path.getsize(filepath),
-                    'files': self.get_files_info()
+                    'all_files': self.get_files_info()
                 })
                 
-                return jsonify({'success': True, 'filename': filename})
-            
-            return jsonify({'error': 'Erreur lors de l\'upload'}), 500
+                result = {'success': True, 'uploaded': len(uploaded_files)}
+                if errors:
+                    result['errors'] = errors
+                return jsonify(result)
+            else:
+                return jsonify({'error': 'Aucun fichier uploadé', 'details': errors}), 500
         
         @self.app.route('/download/<filename>')
         def download_file(filename):
@@ -286,6 +297,82 @@ class FileShareServer:
                 self.log_info(f"❌ Erreur suppression {filename}: {e}")
                 return jsonify({'error': 'Erreur lors de la suppression'}), 500
         
+        @self.app.route('/download_multiple', methods=['POST'])
+        def download_multiple():
+            if 'username' not in session:
+                return jsonify({'error': 'Non connecté'}), 401
+            
+            try:
+                data = request.get_json()
+                filenames = data.get('files', [])
+                
+                if not filenames:
+                    return jsonify({'error': 'Aucun fichier sélectionné'}), 400
+                
+                # Créer un zip en mémoire
+                memory_file = io.BytesIO()
+                
+                with zipfile.ZipFile(memory_file, 'w', zipfile.ZIP_DEFLATED) as zf:
+                    for filename in filenames:
+                        file_path = os.path.join(self.upload_folder, secure_filename(filename))
+                        if os.path.exists(file_path):
+                            zf.write(file_path, filename)
+                        else:
+                            self.log_info(f"⚠️ Fichier non trouvé pour le zip: {filename}")
+                
+                memory_file.seek(0)
+                
+                zip_name = f"fichiers_partages_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+                self.log_info(f"📦 Téléchargement multiple: {len(filenames)} fichiers par {session['username']}")
+                
+                return send_file(
+                    memory_file,
+                    mimetype='application/zip',
+                    as_attachment=True,
+                    download_name=zip_name
+                )
+                
+            except Exception as e:
+                self.log_info(f"❌ Erreur téléchargement multiple: {e}")
+                return jsonify({'error': 'Erreur lors de la création du zip'}), 500
+        
+        @self.app.route('/preview/<filename>')
+        def preview_file(filename):
+            if 'username' not in session:
+                return redirect(url_for('login'))
+            
+            try:
+                file_path = os.path.join(self.upload_folder, secure_filename(filename))
+                if os.path.exists(file_path):
+                    # Vérifier le type de fichier
+                    mimetype, _ = mimetypes.guess_type(file_path)
+                    if mimetype and (mimetype.startswith('image/') or mimetype.startswith('video/')):
+                        return send_file(file_path, mimetype=mimetype)
+                    else:
+                        return jsonify({'error': 'Prévisualisation non supportée'}), 400
+                else:
+                    return jsonify({'error': 'Fichier non trouvé'}), 404
+            except Exception as e:
+                self.log_info(f"❌ Erreur prévisualisation {filename}: {e}")
+                return jsonify({'error': 'Erreur lors de la prévisualisation'}), 500
+        
+        @self.app.route('/search')
+        def search_files():
+            if 'username' not in session:
+                return jsonify({'error': 'Non connecté'}), 401
+            
+            query = request.args.get('q', '').strip().lower()
+            if not query:
+                return jsonify({'files': []})
+            
+            all_files = self.get_files_info()
+            matching_files = [
+                file for file in all_files 
+                if query in file['name'].lower() or query in file['owner'].lower()
+            ]
+            
+            return jsonify({'files': matching_files})
+        
         @self.app.route('/api/files')
         def api_files():
             if 'username' not in session:
@@ -323,7 +410,7 @@ class FileShareServer:
                 emit('pong')
     
     def get_files_info(self):
-        """Récupère les informations des fichiers"""
+        """Récupère les informations des fichiers avec type et prévisualisation"""
         files = []
         try:
             for filename in os.listdir(self.upload_folder):
@@ -333,11 +420,36 @@ class FileShareServer:
                 file_path = os.path.join(self.upload_folder, filename)
                 if os.path.isfile(file_path):
                     stat = os.stat(file_path)
+                    mimetype, _ = mimetypes.guess_type(file_path)
+                    
+                    # Déterminer le type de fichier pour l'icône et la prévisualisation
+                    file_type = 'other'
+                    is_previewable = False
+                    
+                    if mimetype:
+                        if mimetype.startswith('image/'):
+                            file_type = 'image'
+                            is_previewable = True
+                        elif mimetype.startswith('video/'):
+                            file_type = 'video'
+                            is_previewable = True
+                        elif mimetype.startswith('audio/'):
+                            file_type = 'audio'
+                        elif 'pdf' in mimetype:
+                            file_type = 'pdf'
+                        elif any(doc_type in mimetype for doc_type in ['word', 'document', 'text']):
+                            file_type = 'document'
+                        elif 'zip' in mimetype or 'archive' in mimetype:
+                            file_type = 'archive'
+                    
                     files.append({
                         'name': filename,
                         'size': stat.st_size,
                         'modified': datetime.fromtimestamp(stat.st_mtime).strftime('%H:%M:%S'),
-                        'owner': self.file_owners.get(filename, 'Inconnu')
+                        'owner': self.file_owners.get(filename, 'Inconnu'),
+                        'type': file_type,
+                        'mimetype': mimetype or 'application/octet-stream',
+                        'is_previewable': is_previewable
                     })
         except Exception as e:
             self.log_info(f"❌ Erreur lecture dossier: {e}")

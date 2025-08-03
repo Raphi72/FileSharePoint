@@ -6,6 +6,9 @@ class FileShareClient {
         this.maxReconnectAttempts = 5;
         this.reconnectDelay = 1000;
         this.pingInterval = null;
+        this.selectedFiles = new Set();
+        this.searchTimeout = null;
+        this.currentFiles = [];
         
         this.init();
     }
@@ -54,6 +57,12 @@ class FileShareClient {
         this.socket.on('file_uploaded', (data) => {
             this.showToast(`${data.uploader} a uploadé "${data.filename}"`, 'success');
             this.updateFilesList(data.files);
+        });
+        
+        this.socket.on('files_uploaded', (data) => {
+            const count = data.files.length;
+            this.showToast(`${data.uploader} a uploadé ${count} fichier${count > 1 ? 's' : ''}`, 'success');
+            this.updateFilesList(data.all_files);
         });
         
         this.socket.on('file_deleted', (data) => {
@@ -129,6 +138,8 @@ class FileShareClient {
         const filesList = document.getElementById('files-list');
         const filesCount = document.getElementById('files-count');
         
+        this.currentFiles = files; // Sauvegarder pour les opérations futures
+        
         if (filesList && filesCount) {
             filesCount.textContent = files.length;
             
@@ -141,12 +152,27 @@ class FileShareClient {
                     </div>
                 `;
             } else {
+                const getFileIcon = (fileType) => {
+                    const iconMap = {
+                        'image': 'fas fa-image text-success',
+                        'video': 'fas fa-video text-info', 
+                        'audio': 'fas fa-music text-warning',
+                        'pdf': 'fas fa-file-pdf text-danger',
+                        'document': 'fas fa-file-word text-primary',
+                        'archive': 'fas fa-file-archive text-warning'
+                    };
+                    return iconMap[fileType] || 'fas fa-file text-muted';
+                };
+                
                 filesList.innerHTML = `
                     <div class="table-responsive">
                         <table class="table table-hover">
                             <thead>
                                 <tr>
-                                    <th><i class="fas fa-file me-1"></i> Nom</th>
+                                    <th width="40">
+                                        <input type="checkbox" id="select-all-checkbox" class="form-check-input">
+                                    </th>
+                                    <th><i class="fas fa-file me-1"></i> Fichier</th>
                                     <th><i class="fas fa-weight me-1"></i> Taille</th>
                                     <th><i class="fas fa-user me-1"></i> Propriétaire</th>
                                     <th><i class="fas fa-clock me-1"></i> Modifié</th>
@@ -157,8 +183,25 @@ class FileShareClient {
                                 ${files.map(file => `
                                     <tr>
                                         <td>
-                                            <i class="fas fa-file-alt me-2 text-muted"></i>
-                                            ${this.escapeHtml(file.name)}
+                                            <input type="checkbox" class="form-check-input file-checkbox" 
+                                                   value="${this.escapeHtml(file.name)}">
+                                        </td>
+                                        <td>
+                                            <div class="d-flex align-items-center">
+                                                ${file.is_previewable ? `
+                                                    <img src="/preview/${encodeURIComponent(file.name)}" 
+                                                         class="file-preview me-2" alt="Prévisualisation"
+                                                         style="width: 40px; height: 40px; object-fit: cover; border-radius: 4px;"
+                                                         onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+                                                    <i class="fas fa-image me-2 text-muted" style="display: none;"></i>
+                                                ` : `
+                                                    <i class="${getFileIcon(file.type)} me-2"></i>
+                                                `}
+                                                <div>
+                                                    <div class="fw-medium">${this.escapeHtml(file.name)}</div>
+                                                    ${file.is_previewable ? `<small class="text-muted">${file.type ? file.type.charAt(0).toUpperCase() + file.type.slice(1) : ''}</small>` : ''}
+                                                </div>
+                                            </div>
                                         </td>
                                         <td>
                                             <span class="badge bg-secondary">
@@ -171,13 +214,19 @@ class FileShareClient {
                                         <td>${file.modified}</td>
                                         <td>
                                             <div class="btn-group btn-group-sm">
+                                                ${file.is_previewable ? `
+                                                    <button class="btn btn-outline-info preview-btn" 
+                                                            data-filename="${this.escapeHtml(file.name)}" title="Prévisualiser">
+                                                        <i class="fas fa-eye"></i>
+                                                    </button>
+                                                ` : ''}
                                                 <a href="/download/${encodeURIComponent(file.name)}" 
-                                                   class="btn btn-outline-success">
+                                                   class="btn btn-outline-success" title="Télécharger">
                                                     <i class="fas fa-download"></i>
                                                 </a>
                                                 ${file.owner === window.currentUser ? `
                                                     <button class="btn btn-outline-danger delete-btn" 
-                                                            data-filename="${this.escapeHtml(file.name)}">
+                                                            data-filename="${this.escapeHtml(file.name)}" title="Supprimer">
                                                         <i class="fas fa-trash"></i>
                                                     </button>
                                                 ` : ''}
@@ -190,8 +239,10 @@ class FileShareClient {
                     </div>
                 `;
                 
-                // Réattacher les événements de suppression
+                // Réattacher tous les événements
                 this.attachDeleteEvents();
+                this.attachFileEvents();
+                this.updateFileSelection(); // Mettre à jour l'état des sélections
             }
         }
     }
@@ -200,7 +251,6 @@ class FileShareClient {
         // Upload form
         const uploadForm = document.getElementById('upload-form');
         const fileInput = document.getElementById('file-input');
-        const uploadBtn = document.getElementById('upload-btn');
         
         if (uploadForm) {
             uploadForm.addEventListener('submit', (e) => {
@@ -209,8 +259,48 @@ class FileShareClient {
             });
         }
         
-        // Initial delete buttons
+        // File input change event for multiple files display
+        if (fileInput) {
+            fileInput.addEventListener('change', (e) => {
+                this.updateSelectedFilesDisplay(e.target.files);
+            });
+        }
+        
+        // Search functionality
+        const searchInput = document.getElementById('search-input');
+        const clearSearch = document.getElementById('clear-search');
+        
+        if (searchInput) {
+            searchInput.addEventListener('input', (e) => {
+                clearTimeout(this.searchTimeout);
+                this.searchTimeout = setTimeout(() => {
+                    this.performSearch(e.target.value);
+                }, 300);
+            });
+        }
+        
+        if (clearSearch) {
+            clearSearch.addEventListener('click', () => {
+                searchInput.value = '';
+                this.clearSearch();
+            });
+        }
+        
+        // Selection buttons
+        const selectAllBtn = document.getElementById('select-all-btn');
+        const downloadSelectedBtn = document.getElementById('download-selected-btn');
+        
+        if (selectAllBtn) {
+            selectAllBtn.addEventListener('click', () => this.toggleSelectAll());
+        }
+        
+        if (downloadSelectedBtn) {
+            downloadSelectedBtn.addEventListener('click', () => this.downloadSelected());
+        }
+        
+        // Initial events
         this.attachDeleteEvents();
+        this.attachFileEvents();
     }
     
     attachDeleteEvents() {
@@ -223,6 +313,32 @@ class FileShareClient {
         });
     }
     
+    updateSelectedFilesDisplay(files) {
+        const selectedFilesDiv = document.getElementById('selected-files');
+        if (!selectedFilesDiv) return;
+        
+        if (files.length === 0) {
+            selectedFilesDiv.style.display = 'none';
+            return;
+        }
+        
+        selectedFilesDiv.style.display = 'block';
+        selectedFilesDiv.innerHTML = `
+            <div class="small text-muted mb-2">
+                <i class="fas fa-files me-1"></i>
+                ${files.length} fichier${files.length > 1 ? 's' : ''} sélectionné${files.length > 1 ? 's' : ''}:
+            </div>
+            <div class="d-flex flex-wrap gap-1">
+                ${Array.from(files).map(file => `
+                    <span class="badge bg-secondary">
+                        ${file.name}
+                        <small>(${(file.size / 1024 / 1024).toFixed(1)} MB)</small>
+                    </span>
+                `).join('')}
+            </div>
+        `;
+    }
+    
     async handleFileUpload() {
         const fileInput = document.getElementById('file-input');
         const uploadBtn = document.getElementById('upload-btn');
@@ -231,13 +347,17 @@ class FileShareClient {
         const progressPercent = document.getElementById('upload-percent');
         
         if (!fileInput.files.length) {
-            this.showToast('Veuillez sélectionner un fichier', 'warning');
+            this.showToast('Veuillez sélectionner au moins un fichier', 'warning');
             return;
         }
         
-        const file = fileInput.files[0];
+        const files = Array.from(fileInput.files);
         const formData = new FormData();
-        formData.append('file', file);
+        
+        // Ajouter tous les fichiers
+        files.forEach(file => {
+            formData.append('files', file);
+        });
         
         // Interface upload
         uploadBtn.disabled = true;
@@ -245,7 +365,7 @@ class FileShareClient {
         progressContainer.style.display = 'block';
         
         // Mise à jour compteur uploads actifs
-        this.updateActiveUploads(1);
+        this.updateActiveUploads(files.length);
         
         try {
             const xhr = new XMLHttpRequest();
@@ -262,8 +382,14 @@ class FileShareClient {
                 if (xhr.status === 200) {
                     const response = JSON.parse(xhr.responseText);
                     if (response.success) {
-                        this.showToast(`Fichier "${response.filename}" uploadé avec succès!`, 'success');
+                        const count = response.uploaded;
+                        this.showToast(`${count} fichier${count > 1 ? 's' : ''} uploadé${count > 1 ? 's' : ''} avec succès!`, 'success');
                         fileInput.value = '';
+                        this.updateSelectedFilesDisplay([]);
+                        
+                        if (response.errors && response.errors.length > 0) {
+                            this.showToast(`Quelques erreurs: ${response.errors.join(', ')}`, 'warning');
+                        }
                     } else {
                         this.showToast(response.error || 'Erreur lors de l\'upload', 'danger');
                     }
@@ -302,7 +428,201 @@ class FileShareClient {
         progressBar.style.width = '0%';
         progressPercent.textContent = '0%';
         
-        this.updateActiveUploads(-1);
+        this.updateActiveUploads(-this.selectedFiles.size || -1);
+    }
+    
+    // Nouvelles fonctionnalités de sélection
+    attachFileEvents() {
+        // Checkboxes individuelles
+        document.addEventListener('change', (e) => {
+            if (e.target.classList.contains('file-checkbox')) {
+                this.updateFileSelection();
+            }
+        });
+        
+        // Checkbox "Tout sélectionner"
+        const selectAllCheckbox = document.getElementById('select-all-checkbox');
+        if (selectAllCheckbox) {
+            selectAllCheckbox.addEventListener('change', (e) => {
+                this.setAllFilesSelected(e.target.checked);
+            });
+        }
+        
+        // Boutons de prévisualisation
+        document.addEventListener('click', (e) => {
+            if (e.target.closest('.preview-btn')) {
+                const filename = e.target.closest('.preview-btn').dataset.filename;
+                this.showPreview(filename);
+            }
+        });
+    }
+    
+    updateFileSelection() {
+        const checkboxes = document.querySelectorAll('.file-checkbox');
+        const selectedCount = document.querySelectorAll('.file-checkbox:checked').length;
+        const selectAllCheckbox = document.getElementById('select-all-checkbox');
+        const downloadBtn = document.getElementById('download-selected-btn');
+        const selectedCountSpan = document.getElementById('selected-count');
+        
+        // Mise à jour du bouton de téléchargement
+        if (selectedCount > 0) {
+            downloadBtn.style.display = 'inline-block';
+            selectedCountSpan.textContent = selectedCount;
+        } else {
+            downloadBtn.style.display = 'none';
+        }
+        
+        // Mise à jour de la checkbox "Tout sélectionner"
+        if (selectAllCheckbox) {
+            if (selectedCount === 0) {
+                selectAllCheckbox.indeterminate = false;
+                selectAllCheckbox.checked = false;
+            } else if (selectedCount === checkboxes.length) {
+                selectAllCheckbox.indeterminate = false;
+                selectAllCheckbox.checked = true;
+            } else {
+                selectAllCheckbox.indeterminate = true;
+            }
+        }
+        
+        // Mise à jour de l'ensemble des fichiers sélectionnés
+        this.selectedFiles.clear();
+        document.querySelectorAll('.file-checkbox:checked').forEach(checkbox => {
+            this.selectedFiles.add(checkbox.value);
+        });
+    }
+    
+    toggleSelectAll() {
+        const checkboxes = document.querySelectorAll('.file-checkbox');
+        const allSelected = Array.from(checkboxes).every(cb => cb.checked);
+        this.setAllFilesSelected(!allSelected);
+    }
+    
+    setAllFilesSelected(selected) {
+        const checkboxes = document.querySelectorAll('.file-checkbox');
+        checkboxes.forEach(checkbox => {
+            checkbox.checked = selected;
+        });
+        this.updateFileSelection();
+    }
+    
+    async downloadSelected() {
+        if (this.selectedFiles.size === 0) {
+            this.showToast('Aucun fichier sélectionné', 'warning');
+            return;
+        }
+        
+        try {
+            const response = await fetch('/download_multiple', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    files: Array.from(this.selectedFiles)
+                })
+            });
+            
+            if (response.ok) {
+                const blob = await response.blob();
+                const url = window.URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `fichiers_partages_${new Date().toISOString().slice(0,10)}.zip`;
+                document.body.appendChild(a);
+                a.click();
+                window.URL.revokeObjectURL(url);
+                document.body.removeChild(a);
+                
+                this.showToast(`${this.selectedFiles.size} fichiers téléchargés`, 'success');
+            } else {
+                const error = await response.json();
+                this.showToast(error.error || 'Erreur lors du téléchargement', 'danger');
+            }
+        } catch (error) {
+            console.error('Erreur téléchargement multiple:', error);
+            this.showToast('Erreur lors du téléchargement', 'danger');
+        }
+    }
+    
+    // Fonctionnalité de recherche
+    async performSearch(query) {
+        if (!query.trim()) {
+            this.clearSearch();
+            return;
+        }
+        
+        try {
+            const response = await fetch(`/search?q=${encodeURIComponent(query)}`);
+            const data = await response.json();
+            
+            if (response.ok) {
+                this.updateFilesList(data.files);
+            } else {
+                console.error('Erreur recherche:', data.error);
+            }
+        } catch (error) {
+            console.error('Erreur recherche:', error);
+        }
+    }
+    
+    clearSearch() {
+        // Recharger tous les fichiers
+        this.loadAllFiles();
+    }
+    
+    async loadAllFiles() {
+        try {
+            const response = await fetch('/api/files');
+            const data = await response.json();
+            
+            if (response.ok) {
+                this.updateFilesList(data.files);
+            }
+        } catch (error) {
+            console.error('Erreur chargement fichiers:', error);
+        }
+    }
+    
+    // Prévisualisation
+    showPreview(filename) {
+        const modal = new bootstrap.Modal(document.getElementById('previewModal'));
+        const modalTitle = document.getElementById('previewModalTitle');
+        const previewContent = document.getElementById('preview-content');
+        const downloadBtn = document.getElementById('preview-download-btn');
+        
+        modalTitle.textContent = `Prévisualisation - ${filename}`;
+        downloadBtn.href = `/download/${encodeURIComponent(filename)}`;
+        
+        // Déterminer le type de fichier
+        const fileExtension = filename.toLowerCase().split('.').pop();
+        const isImage = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg'].includes(fileExtension);
+        const isVideo = ['mp4', 'webm', 'ogg', 'mov', 'avi'].includes(fileExtension);
+        
+        if (isImage) {
+            previewContent.innerHTML = `
+                <img src="/preview/${encodeURIComponent(filename)}" 
+                     class="img-fluid" 
+                     alt="${filename}"
+                     style="max-height: 70vh;">
+            `;
+        } else if (isVideo) {
+            previewContent.innerHTML = `
+                <video controls class="w-100" style="max-height: 70vh;">
+                    <source src="/preview/${encodeURIComponent(filename)}" type="video/${fileExtension}">
+                    Votre navigateur ne supporte pas la lecture vidéo.
+                </video>
+            `;
+        } else {
+            previewContent.innerHTML = `
+                <div class="text-center py-4">
+                    <i class="fas fa-file fa-3x text-muted mb-3"></i>
+                    <p class="text-muted">Prévisualisation non disponible pour ce type de fichier</p>
+                </div>
+            `;
+        }
+        
+        modal.show();
     }
     
     updateActiveUploads(delta) {
