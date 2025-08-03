@@ -1,0 +1,1423 @@
+def run(self):
+        """Lance le serveur"""
+        local_ip = self.get_local_ip()
+        protocol = "https" if self.use_https else "http"
+        
+        self.log_info("🚀 Serveur de partage de fichiers temporaire avec utilisateurs")
+        self.log_info("=" * 60)
+        self.log_info(f"📍 Accès local: {protocol}://127.0.0.1:{self.port}")
+        self.log_info(f"🌐 Accès réseau: {protocol}://{local_ip}:{self.port}")
+        self.log_info("=" * 60)
+        
+        print("🚀 Serveur de partage de fichiers temporaire avec utilisateurs")
+        print("=" * 60)
+        print(f"📍 Accès local: {protocol}://127.0.0.1:{self.port}")
+        print(f"🌐 Accès réseau: {protocol}://{local_ip}:{self.port}")
+        print("=" * 60)
+        print("📱 Utilisez l'une de ces adresses sur votre smartphone/autres appareils")
+        if self.use_https:
+            print("🔒 HTTPS activé - acceptez le certificat auto-signé sur votre navigateur")
+            print("   Sur smartphone: ignorez l'avertissement de sécurité et continuez")
+        print("👥 Chaque utilisateur doit saisir son nom à la première connexion")
+        print("🔄 Interface avec actualisation automatique en temps réel")
+        print("⚠️  ATTENTION: Tous les fichiers seront supprimés à l'arrêt du serveur!")
+        print("📝 Les logs seront sauvegardés dans vos Téléchargements à l'arrêt")
+        print("🛑 Appuyez sur Ctrl+C pour arrêter le serveur")
+        print("=" * 60)
+        
+        try:
+            if self.use_https and self.cert_file and self.key_file:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLSv1_2)
+                context.load_cert_chain(self.cert_file, self.key_file)
+                self.app.run(
+                    host='0.0.0.0',
+                    port=self.port,
+                    debug=False,
+                    threaded=True,
+                    ssl_context=context
+                )
+            else:
+                self.app.run(
+                    host='0.0.0.0',
+                    port=self.port,
+                    debug=False,
+                    threaded=True
+                )
+        except KeyboardInterrupt:
+            self.log_info("🛑 Arrêt du serveur par Ctrl+C")
+            self.save_logs_to_file()
+            self.cleanup()
+        except Exception as e:
+            error_msg = f"❌ Erreur lors du démarrage du serveur: {e}"
+            print(error_msg)
+            self.log_info(error_msg)
+            self.save_logs_to_file()
+            self.cleanup()#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Serveur de partage de fichiers temporaire avec gestion d'utilisateurs
+Permet d'uploader et télécharger des fichiers via une interface web
+Tous les fichiers sont supprimés à l'arrêt du serveur
+"""
+
+import os
+import shutil
+import tempfile
+import socket
+import ssl
+import json
+import time
+import mimetypes
+import logging
+from datetime import datetime, timedelta
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from flask import Flask, request, render_template_string, send_file, redirect, url_for, flash, jsonify, session
+from werkzeug.utils import secure_filename
+from werkzeug.serving import make_server
+import threading
+import atexit
+import signal
+import sys
+import zipfile
+import io
+
+class FileShareServer:
+    def __init__(self, port=8080, use_https=True):
+        self.app = Flask(__name__)
+        self.app.secret_key = 'temporary_secret_key_for_flash_messages_and_sessions'
+        self.port = port
+        self.use_https = use_https
+        self.upload_folder = tempfile.mkdtemp(prefix='file_share_')
+        self.server = None
+        self.cert_file = None
+        self.key_file = None
+        self.start_time = datetime.now()
+        
+        # Gestion des utilisateurs connectés
+        self.connected_users = {}  # {session_id: {'name': 'nom', 'last_seen': timestamp}}
+        self.file_owners = {}  # {filename: 'nom_utilisateur'}
+        
+        # Configuration des logs
+        self.setup_logging()
+        
+        # Configuration
+        self.app.config['UPLOAD_FOLDER'] = self.upload_folder
+        self.app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024  # 500MB max
+        
+        self.log_info(f"📁 Dossier temporaire créé: {self.upload_folder}")
+        
+        # Créer certificat SSL si HTTPS activé
+        if self.use_https:
+            self.create_ssl_certificate()
+        
+        # Nettoyer à l'arrêt
+        atexit.register(self.cleanup)
+        signal.signal(signal.SIGINT, self._signal_handler)
+        signal.signal(signal.SIGTERM, self._signal_handler)
+        
+        self.setup_routes()
+        
+        # Thread pour nettoyer les utilisateurs inactifs
+        self.cleanup_thread = threading.Thread(target=self.cleanup_inactive_users, daemon=True)
+        self.cleanup_thread.start()
+        
+        # Variables pour l'actualisation en temps réel
+        self.last_update = time.time()
+        self.update_clients = []  # Liste des clients connectés en SSE
+    
+    def setup_logging(self):
+        """Configure le système de logging"""
+        self.log_messages = []
+        
+        # Configuration du logger
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[
+                logging.StreamHandler(sys.stdout)
+            ]
+        )
+        self.logger = logging.getLogger(__name__)
+    
+    def log_info(self, message):
+        """Ajoute un message aux logs"""
+        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        log_entry = f"[{timestamp}] {message}"
+        self.log_messages.append(log_entry)
+        print(message)
+    
+    def save_logs_to_file(self):
+        """Sauvegarde les logs dans un fichier dans le dossier Téléchargements"""
+        try:
+            # Trouver le dossier Téléchargements
+            downloads_folder = os.path.join(os.path.expanduser("~"), "Downloads")
+            if not os.path.exists(downloads_folder):
+                downloads_folder = os.path.join(os.path.expanduser("~"), "Téléchargements")
+            if not os.path.exists(downloads_folder):
+                downloads_folder = os.path.expanduser("~")  # Dossier utilisateur par défaut
+            
+            # Nom du fichier avec date et heure
+            end_time = datetime.now().strftime('%Y%m%d_%H%M%S')
+            filename = f"log-{end_time}.txt"
+            filepath = os.path.join(downloads_folder, filename)
+            
+            # Statistiques de session
+            session_duration = datetime.now() - self.start_time
+            total_files_uploaded = len(self.file_owners)
+            max_users = len(self.connected_users)
+            
+            # Écriture du fichier de log
+            with open(filepath, 'w', encoding='utf-8') as f:
+                f.write("="*60 + "\n")
+                f.write("LOG DU SERVEUR DE PARTAGE TEMPORAIRE\n")
+                f.write("="*60 + "\n")
+                f.write(f"Démarrage: {self.start_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"Arrêt: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"Durée de session: {session_duration}\n")
+                f.write(f"Port utilisé: {self.port}\n")
+                f.write(f"Protocole: {'HTTPS' if self.use_https else 'HTTP'}\n")
+                f.write(f"Dossier temporaire: {self.upload_folder}\n")
+                f.write(f"Nombre total de fichiers uploadés: {total_files_uploaded}\n")
+                f.write(f"Utilisateurs connectés (au moment de l'arrêt): {max_users}\n")
+                f.write("="*60 + "\n\n")
+                
+                f.write("HISTORIQUE DES ÉVÉNEMENTS:\n")
+                f.write("-"*40 + "\n")
+                for log_message in self.log_messages:
+                    f.write(log_message + "\n")
+                
+                if self.file_owners:
+                    f.write("\n" + "="*60 + "\n")
+                    f.write("FICHIERS UPLOADÉS PENDANT LA SESSION:\n")
+                    f.write("-"*40 + "\n")
+                    for filename, owner in self.file_owners.items():
+                        f.write(f"• {filename} - uploadé par: {owner}\n")
+                
+                if self.connected_users:
+                    f.write("\n" + "="*60 + "\n")
+                    f.write("UTILISATEURS CONNECTÉS:\n")
+                    f.write("-"*40 + "\n")
+                    for user_data in self.connected_users.values():
+                        last_seen = datetime.fromtimestamp(user_data['last_seen'])
+                        f.write(f"• {user_data['name']} - dernière activité: {last_seen.strftime('%H:%M:%S')}\n")
+            
+            self.log_info(f"📄 Logs sauvegardés: {filepath}")
+            
+        except Exception as e:
+            print(f"❌ Erreur lors de la sauvegarde des logs: {e}")
+    
+    def notify_update(self):
+        """Notifie tous les clients connectés d'une mise à jour"""
+        self.last_update = time.time()
+        # Les clients se mettront à jour via l'API de polling
+    
+    def _signal_handler(self, signum, frame):
+        self.log_info("\n🛑 Arrêt du serveur demandé par l'utilisateur")
+        self.save_logs_to_file()
+        self.cleanup()
+        sys.exit(0)
+    
+    def cleanup_inactive_users(self):
+        """Nettoie les utilisateurs inactifs toutes les 30 secondes"""
+        while True:
+            time.sleep(30)
+            current_time = time.time()
+            inactive_users = []
+            
+            for session_id, user_data in self.connected_users.items():
+                if current_time - user_data['last_seen'] > 300:  # 5 minutes d'inactivité
+                    inactive_users.append(session_id)
+            
+            for session_id in inactive_users:
+                username = self.connected_users[session_id]['name']
+                del self.connected_users[session_id]
+                self.log_info(f"👋 Utilisateur déconnecté par inactivité: {username}")
+                self.notify_update()
+    
+    def update_user_activity(self, username):
+        """Met à jour l'activité de l'utilisateur"""
+        if 'user_id' not in session:
+            session['user_id'] = os.urandom(16).hex()
+            self.log_info(f"👤 Nouvel utilisateur connecté: {username}")
+            self.notify_update()
+        
+        self.connected_users[session['user_id']] = {
+            'name': username,
+            'last_seen': time.time()
+        }
+    
+    def create_ssl_certificate(self):
+        """Crée un certificat SSL auto-signé temporaire"""
+        try:
+            # Générer une clé privée
+            private_key = rsa.generate_private_key(
+                public_exponent=65537,
+                key_size=2048,
+            )
+            
+            # Créer le certificat
+            subject = issuer = x509.Name([
+                x509.NameAttribute(NameOID.COUNTRY_NAME, "FR"),
+                x509.NameAttribute(NameOID.STATE_OR_PROVINCE_NAME, "France"),
+                x509.NameAttribute(NameOID.LOCALITY_NAME, "Local"),
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Temporary File Share"),
+                x509.NameAttribute(NameOID.COMMON_NAME, "localhost"),
+            ])
+            
+            cert = x509.CertificateBuilder().subject_name(
+                subject
+            ).issuer_name(
+                issuer
+            ).public_key(
+                private_key.public_key()
+            ).serial_number(
+                x509.random_serial_number()
+            ).not_valid_before(
+                datetime.utcnow()
+            ).not_valid_after(
+                datetime.utcnow() + timedelta(days=1)
+            ).add_extension(
+                x509.SubjectAlternativeName([
+                    x509.DNSName("localhost"),
+                    x509.DNSName("127.0.0.1"),
+                    x509.IPAddress(socket.inet_aton("127.0.0.1")),
+                    x509.IPAddress(socket.inet_aton(self.get_local_ip())),
+                ]),
+                critical=False,
+            ).sign(private_key, hashes.SHA256())
+            
+            # Sauvegarder les fichiers temporaires
+            self.cert_file = os.path.join(self.upload_folder, 'cert.pem')
+            self.key_file = os.path.join(self.upload_folder, 'key.pem')
+            
+            with open(self.cert_file, 'wb') as f:
+                f.write(cert.public_bytes(serialization.Encoding.PEM))
+            
+            with open(self.key_file, 'wb') as f:
+                f.write(private_key.private_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PrivateFormat.PKCS8,
+                    encryption_algorithm=serialization.NoEncryption()
+                ))
+            
+            print("🔒 Certificat SSL temporaire créé")
+            self.log_info("🔒 Certificat SSL temporaire créé")
+            
+        except Exception as e:
+            error_msg = f"⚠️ Erreur lors de la création du certificat SSL: {e}"
+            print(error_msg)
+            self.log_info(error_msg)
+            print("📡 Basculement vers HTTP...")
+            self.log_info("📡 Basculement vers HTTP...")
+            self.use_https = False
+
+    def cleanup(self):
+        """Supprime tous les fichiers temporaires"""
+        if os.path.exists(self.upload_folder):
+            # Compter les fichiers avant suppression
+            files_count = len([f for f in os.listdir(self.upload_folder) 
+                             if os.path.isfile(os.path.join(self.upload_folder, f)) and not f.endswith('.pem')])
+            
+            shutil.rmtree(self.upload_folder)
+            cleanup_msg = f"🗑️ Dossier temporaire supprimé: {self.upload_folder} ({files_count} fichiers supprimés)"
+            print(cleanup_msg)
+            self.log_info(cleanup_msg)
+    
+    def get_local_ip(self):
+        """Obtient l'adresse IP locale"""
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except:
+            return "127.0.0.1"
+    
+    def is_image(self, filename):
+        """Vérifie si le fichier est une image"""
+        mime_type, _ = mimetypes.guess_type(filename)
+        return mime_type and mime_type.startswith('image/')
+    
+    def is_video(self, filename):
+        """Vérifie si le fichier est une vidéo"""
+        mime_type, _ = mimetypes.guess_type(filename)
+        return mime_type and mime_type.startswith('video/')
+    
+    def setup_routes(self):
+        """Configure les routes Flask"""
+        
+        @self.app.route('/')
+        def index():
+            # Vérifier si l'utilisateur a un nom
+            if 'username' not in session:
+                return render_template_string(LOGIN_TEMPLATE)
+            
+            # Mettre à jour l'activité
+            self.update_user_activity(session['username'])
+            
+            files = []
+            if os.path.exists(self.upload_folder):
+                for filename in os.listdir(self.upload_folder):
+                    filepath = os.path.join(self.upload_folder, filename)
+                    if os.path.isfile(filepath) and not filename.endswith(('.pem')):
+                        size = os.path.getsize(filepath)
+                        size_str = self.format_file_size(size)
+                        owner = self.file_owners.get(filename, 'Inconnu')
+                        files.append({
+                            'name': filename,
+                            'size': size_str,
+                            'owner': owner,
+                            'is_image': self.is_image(filename),
+                            'is_video': self.is_video(filename)
+                        })
+            
+            return render_template_string(
+                MAIN_TEMPLATE, 
+                files=files, 
+                username=session['username'],
+                connected_users=list(self.connected_users.values())
+            )
+        
+        @self.app.route('/login', methods=['POST'])
+        def login():
+            username = request.form.get('username', '').strip()
+            if username:
+                session['username'] = username
+                self.update_user_activity(username)
+                flash(f'Bienvenue {username}!')
+            return redirect(url_for('index'))
+        
+        @self.app.route('/logout')
+        def logout():
+            username = session.get('username', 'Inconnu')
+            if 'user_id' in session and session['user_id'] in self.connected_users:
+                del self.connected_users[session['user_id']]
+                self.log_info(f"👋 Utilisateur déconnecté: {username}")
+                self.notify_update()
+            session.clear()
+            return redirect(url_for('index'))
+        
+        @self.app.route('/upload', methods=['POST'])
+        def upload_file():
+            if 'username' not in session:
+                return redirect(url_for('index'))
+            
+            if 'files[]' not in request.files:
+                flash('Aucun fichier sélectionné')
+                return redirect(url_for('index'))
+            
+            files = request.files.getlist('files[]')
+            uploaded_count = 0
+            
+            for file in files:
+                if file and file.filename:
+                    filename = secure_filename(file.filename)
+                    if filename:
+                        filepath = os.path.join(self.upload_folder, filename)
+                        file.save(filepath)
+                        self.file_owners[filename] = session['username']
+                        self.log_info(f"📤 Fichier uploadé: {filename} par {session['username']}")
+                        uploaded_count += 1
+            
+            if uploaded_count > 0:
+                flash(f'{uploaded_count} fichier(s) uploadé(s) avec succès!')
+                self.notify_update()
+            else:
+                flash('Aucun fichier valide uploadé')
+            
+            return redirect(url_for('index'))
+        
+        @self.app.route('/download/<filename>')
+        def download_file(filename):
+            try:
+                user = session.get('username', 'Inconnu')
+                self.log_info(f"⬇️ Téléchargement: {filename} par {user}")
+                return send_file(
+                    os.path.join(self.upload_folder, filename),
+                    as_attachment=True,
+                    download_name=filename
+                )
+            except FileNotFoundError:
+                flash('Fichier non trouvé')
+                return redirect(url_for('index'))
+        
+        @self.app.route('/download_multiple', methods=['POST'])
+        def download_multiple():
+            selected_files = request.form.getlist('selected_files')
+            if not selected_files:
+                flash('Aucun fichier sélectionné')
+                return redirect(url_for('index'))
+            
+            user = session.get('username', 'Inconnu')
+            self.log_info(f"📦 Téléchargement multiple: {len(selected_files)} fichiers par {user}")
+            
+            # Créer un zip en mémoire
+            memory_file = io.BytesIO()
+            
+            with zipfile.ZipFile(memory_file, 'w', zipfile.ZIP_DEFLATED) as zf:
+                for filename in selected_files:
+                    filepath = os.path.join(self.upload_folder, filename)
+                    if os.path.exists(filepath):
+                        zf.write(filepath, filename)
+            
+            memory_file.seek(0)
+            
+            return send_file(
+                memory_file,
+                as_attachment=True,
+                download_name=f'fichiers_selectionnes_{int(time.time())}.zip',
+                mimetype='application/zip'
+            )
+        
+        @self.app.route('/preview/<filename>')
+        def preview_file(filename):
+            try:
+                filepath = os.path.join(self.upload_folder, filename)
+                if not os.path.exists(filepath):
+                    return "Fichier non trouvé", 404
+                
+                if self.is_image(filename):
+                    return send_file(filepath)
+                elif self.is_video(filename):
+                    return send_file(filepath)
+                else:
+                    return "Prévisualisation non disponible", 400
+            except:
+                return "Erreur lors de la prévisualisation", 500
+        
+        @self.app.route('/delete/<filename>')
+        def delete_file(filename):
+            try:
+                filepath = os.path.join(self.upload_folder, filename)
+                if os.path.exists(filepath):
+                    os.remove(filepath)
+                    user = session.get('username', 'Inconnu')
+                    if filename in self.file_owners:
+                        del self.file_owners[filename]
+                    self.log_info(f"🗑️ Fichier supprimé: {filename} par {user}")
+                    flash(f'Fichier {filename} supprimé')
+                    self.notify_update()
+                else:
+                    flash('Fichier non trouvé')
+            except Exception as e:
+                flash(f'Erreur lors de la suppression: {str(e)}')
+            return redirect(url_for('index'))
+        
+        @self.app.route('/api/users')
+        def api_users():
+            """API pour obtenir la liste des utilisateurs connectés"""
+            return jsonify({
+                'users': list(self.connected_users.values()),
+                'count': len(self.connected_users),
+                'last_update': self.last_update
+            })
+        
+        @self.app.route('/api/files')
+        def api_files():
+            """API pour obtenir la liste des fichiers"""
+            files = []
+            if os.path.exists(self.upload_folder):
+                for filename in os.listdir(self.upload_folder):
+                    filepath = os.path.join(self.upload_folder, filename)
+                    if os.path.isfile(filepath) and not filename.endswith(('.pem')):
+                        size = os.path.getsize(filepath)
+                        size_str = self.format_file_size(size)
+                        owner = self.file_owners.get(filename, 'Inconnu')
+                        files.append({
+                            'name': filename,
+                            'size': size_str,
+                            'owner': owner,
+                            'is_image': self.is_image(filename),
+                            'is_video': self.is_video(filename)
+                        })
+            
+            return jsonify({
+                'files': files,
+                'count': len(files),
+                'last_update': self.last_update
+            })
+        
+        @self.app.route('/api/status')
+        def api_status():
+            """API pour vérifier le statut du serveur"""
+            file_count = len([f for f in os.listdir(self.upload_folder) 
+                            if os.path.isfile(os.path.join(self.upload_folder, f)) and not f.endswith('.pem')])
+            return jsonify({
+                'status': 'active',
+                'files_count': file_count,
+                'users_count': len(self.connected_users),
+                'upload_folder': self.upload_folder,
+                'last_update': self.last_update,
+                'uptime': str(datetime.now() - self.start_time)
+            })
+    
+    def format_file_size(self, size_bytes):
+        """Formate la taille des fichiers"""
+        if size_bytes == 0:
+            return "0 B"
+        size_names = ["B", "KB", "MB", "GB"]
+        i = 0
+        while size_bytes >= 1024 and i < len(size_names) - 1:
+            size_bytes /= 1024.0
+            i += 1
+        return f"{size_bytes:.1f} {size_names[i]}"
+    
+    def run(self):
+        """Lance le serveur"""
+        local_ip = self.get_local_ip()
+        protocol = "https" if self.use_https else "http"
+        
+        print("🚀 Serveur de partage de fichiers temporaire avec utilisateurs")
+        print("=" * 60)
+        print(f"📍 Accès local: {protocol}://127.0.0.1:{self.port}")
+        print(f"🌐 Accès réseau: {protocol}://{local_ip}:{self.port}")
+        print("=" * 60)
+        print("📱 Utilisez l'une de ces adresses sur votre smartphone/autres appareils")
+        if self.use_https:
+            print("🔒 HTTPS activé - acceptez le certificat auto-signé sur votre navigateur")
+            print("   Sur smartphone: ignorez l'avertissement de sécurité et continuez")
+        print("👥 Chaque utilisateur doit saisir son nom à la première connexion")
+        print("⚠️  ATTENTION: Tous les fichiers seront supprimés à l'arrêt du serveur!")
+        print("🛑 Appuyez sur Ctrl+C pour arrêter le serveur")
+        print("=" * 60)
+        
+        try:
+            if self.use_https and self.cert_file and self.key_file:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLSv1_2)
+                context.load_cert_chain(self.cert_file, self.key_file)
+                self.app.run(
+                    host='0.0.0.0',
+                    port=self.port,
+                    debug=False,
+                    threaded=True,
+                    ssl_context=context
+                )
+            else:
+                self.app.run(
+                    host='0.0.0.0',
+                    port=self.port,
+                    debug=False,
+                    threaded=True
+                )
+        except KeyboardInterrupt:
+            self.cleanup()
+        except Exception as e:
+            print(f"❌ Erreur lors du démarrage du serveur: {e}")
+            self.cleanup()
+
+# Template HTML pour la page de connexion
+LOGIN_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Connexion - Partage Temporaire</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+        
+        .login-container {
+            background: white;
+            border-radius: 15px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.2);
+            padding: 40px 30px;
+            text-align: center;
+            max-width: 400px;
+            width: 100%;
+        }
+        
+        .login-container h1 {
+            color: #333;
+            margin-bottom: 10px;
+            font-size: 2em;
+        }
+        
+        .login-container p {
+            color: #666;
+            margin-bottom: 30px;
+        }
+        
+        .form-group {
+            margin-bottom: 20px;
+        }
+        
+        .form-group input {
+            width: 100%;
+            padding: 15px;
+            border: 2px solid #eee;
+            border-radius: 10px;
+            font-size: 16px;
+            transition: border-color 0.3s;
+        }
+        
+        .form-group input:focus {
+            outline: none;
+            border-color: #667eea;
+        }
+        
+        .login-btn {
+            background: linear-gradient(45deg, #667eea, #764ba2);
+            color: white;
+            border: none;
+            padding: 15px 30px;
+            border-radius: 25px;
+            font-size: 16px;
+            cursor: pointer;
+            width: 100%;
+            transition: transform 0.2s;
+        }
+        
+        .login-btn:hover {
+            transform: translateY(-2px);
+        }
+        
+        .emoji {
+            font-size: 3em;
+            margin-bottom: 20px;
+        }
+    </style>
+</head>
+<body>
+    <div class="login-container">
+        <div class="emoji">👋</div>
+        <h1>Bienvenue !</h1>
+        <p>Entrez votre nom pour accéder au serveur de partage</p>
+        
+        <form method="POST" action="/login">
+            <div class="form-group">
+                <input type="text" name="username" placeholder="Votre nom" required maxlength="20">
+            </div>
+            <button type="submit" class="login-btn">Se connecter</button>
+        </form>
+    </div>
+</body>
+</html>
+'''
+
+# Template HTML pour l'interface principale
+MAIN_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Serveur de Partage Temporaire</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            padding: 20px;
+        }
+        
+        .container {
+            max-width: 1000px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 15px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.2);
+            overflow: hidden;
+        }
+        
+        .header {
+            background: linear-gradient(45deg, #667eea, #764ba2);
+            color: white;
+            padding: 20px 30px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        
+        .header-left {
+            flex: 1;
+        }
+        
+        .header h1 {
+            font-size: 2em;
+            margin-bottom: 5px;
+        }
+        
+        .header p {
+            opacity: 0.9;
+            font-size: 1em;
+        }
+        
+        .user-info {
+            display: flex;
+            align-items: center;
+            gap: 15px;
+            flex-wrap: wrap;
+        }
+        
+        .current-user {
+            background: rgba(255,255,255,0.2);
+            padding: 8px 15px;
+            border-radius: 20px;
+            font-size: 0.9em;
+        }
+        
+        .users-indicator {
+            position: relative;
+            cursor: pointer;
+            background: rgba(255,255,255,0.2);
+            padding: 8px 12px;
+            border-radius: 20px;
+            display: flex;
+            align-items: center;
+            gap: 5px;
+        }
+        
+        .users-dropdown {
+            position: absolute;
+            top: 100%;
+            right: 0;
+            margin-top: 10px;
+            background: white;
+            color: #333;
+            border-radius: 10px;
+            box-shadow: 0 5px 20px rgba(0,0,0,0.2);
+            padding: 15px;
+            min-width: 200px;
+            display: none;
+            z-index: 1000;
+        }
+        
+        .users-dropdown.show {
+            display: block;
+        }
+        
+        .user-list {
+            list-style: none;
+        }
+        
+        .user-list li {
+            padding: 5px 0;
+            border-bottom: 1px solid #eee;
+        }
+        
+        .user-list li:last-child {
+            border-bottom: none;
+        }
+        
+        .logout-btn {
+            background: rgba(255,255,255,0.2);
+            color: white;
+            border: none;
+            padding: 8px 15px;
+            border-radius: 15px;
+            cursor: pointer;
+            text-decoration: none;
+            font-size: 0.9em;
+        }
+        
+        .content {
+            padding: 30px;
+        }
+        
+        .upload-zone {
+            border: 3px dashed #667eea;
+            border-radius: 10px;
+            padding: 40px;
+            text-align: center;
+            margin-bottom: 30px;
+            transition: all 0.3s ease;
+            cursor: pointer;
+        }
+        
+        .upload-zone:hover {
+            border-color: #764ba2;
+            background: #f8f9ff;
+        }
+        
+        .upload-zone.dragover {
+            border-color: #764ba2;
+            background: #f0f0ff;
+            transform: scale(1.02);
+        }
+        
+        .upload-btn {
+            background: linear-gradient(45deg, #667eea, #764ba2);
+            color: white;
+            border: none;
+            padding: 12px 30px;
+            border-radius: 25px;
+            font-size: 16px;
+            cursor: pointer;
+            transition: transform 0.2s;
+        }
+        
+        .upload-btn:hover {
+            transform: translateY(-2px);
+        }
+        
+        .file-input {
+            display: none;
+        }
+        
+        .files-section {
+            margin-top: 30px;
+        }
+        
+        .files-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 20px;
+            padding-bottom: 10px;
+            border-bottom: 2px solid #eee;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+        
+        .files-header h2 {
+            color: #333;
+            flex: 1;
+        }
+        
+        .bulk-actions {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+        }
+        
+        .select-all-btn, .download-selected-btn {
+            padding: 8px 16px;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 14px;
+            transition: transform 0.2s;
+        }
+        
+        .select-all-btn {
+            background: #6c757d;
+            color: white;
+        }
+        
+        .download-selected-btn {
+            background: #007bff;
+            color: white;
+        }
+        
+        .select-all-btn:hover, .download-selected-btn:hover {
+            transform: translateY(-1px);
+        }
+        
+        .file-item {
+            display: flex;
+            align-items: center;
+            padding: 15px;
+            background: #f8f9fa;
+            border-radius: 8px;
+            margin-bottom: 10px;
+            transition: transform 0.2s;
+        }
+        
+        .file-item:hover {
+            transform: translateX(5px);
+            box-shadow: 0 5px 15px rgba(0,0,0,0.1);
+        }
+        
+        .file-checkbox {
+            margin-right: 15px;
+            transform: scale(1.2);
+        }
+        
+        .file-preview {
+            width: 60px;
+            height: 60px;
+            margin-right: 15px;
+            border-radius: 5px;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: #e9ecef;
+            flex-shrink: 0;
+        }
+        
+        .file-preview img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        
+        .file-preview video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        
+        .file-preview-icon {
+            font-size: 24px;
+            color: #6c757d;
+        }
+        
+        .file-info {
+            flex-grow: 1;
+            min-width: 0;
+        }
+        
+        .file-name {
+            font-weight: bold;
+            color: #333;
+            margin-bottom: 5px;
+            word-break: break-word;
+        }
+        
+        .file-details {
+            display: flex;
+            gap: 15px;
+            color: #666;
+            font-size: 0.9em;
+            flex-wrap: wrap;
+        }
+        
+        .file-owner {
+            background: #e3f2fd;
+            color: #1976d2;
+            padding: 2px 8px;
+            border-radius: 12px;
+            font-size: 0.8em;
+        }
+        
+        .file-actions {
+            display: flex;
+            gap: 10px;
+            flex-shrink: 0;
+            flex-wrap: wrap;
+        }
+        
+        .btn {
+            padding: 8px 16px;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            text-decoration: none;
+            font-size: 14px;
+            transition: transform 0.2s;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+        }
+        
+        .btn:hover {
+            transform: translateY(-1px);
+        }
+        
+        .btn-download {
+            background: #28a745;
+            color: white;
+        }
+        
+        .btn-delete {
+            background: #dc3545;
+            color: white;
+        }
+        
+        .flash-messages {
+            margin-bottom: 20px;
+        }
+        
+        .flash-message {
+            padding: 12px 20px;
+            border-radius: 5px;
+            margin-bottom: 10px;
+        }
+        
+        .flash-success {
+            background: #d4edda;
+            color: #155724;
+            border: 1px solid #c3e6cb;
+        }
+        
+        .no-files {
+            text-align: center;
+            color: #666;
+            font-style: italic;
+            padding: 40px;
+        }
+        
+        .warning {
+            background: #fff3cd;
+            color: #856404;
+            padding: 15px;
+            border-radius: 5px;
+            margin-bottom: 20px;
+            border-left: 4px solid #ffc107;
+        }
+        
+        @media (max-width: 768px) {
+            .container {
+                margin: 0;
+                border-radius: 0;
+            }
+            
+            .header {
+                flex-direction: column;
+                gap: 15px;
+                text-align: center;
+            }
+            
+            .user-info {
+                justify-content: center;
+            }
+            
+            .file-item {
+                flex-direction: column;
+                gap: 15px;
+            }
+            
+            .file-preview {
+                align-self: center;
+            }
+            
+            .file-actions {
+                width: 100%;
+                justify-content: center;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <div class="header-left">
+                <h1>📁 Partage Temporaire</h1>
+                <p>Partagez vos fichiers facilement - tout disparaît à l'arrêt du serveur</p>
+            </div>
+            
+            <div class="user-info">
+                <div class="current-user">
+                    👤 {{ username }}
+                </div>
+                
+                <div class="users-indicator" onclick="toggleUsersDropdown()">
+                    <span>👥 {{ connected_users|length }}</span>
+                    <div class="users-dropdown" id="usersDropdown">
+                        <h4>Utilisateurs connectés:</h4>
+                        <ul class="user-list">
+                            {% for user in connected_users %}
+                                <li>{{ user.name }}</li>
+                            {% endfor %}
+                        </ul>
+                    </div>
+                </div>
+                
+                <a href="/logout" class="logout-btn">Déconnexion</a>
+            </div>
+        </div>
+        
+        <div class="content">
+            <div class="warning">
+                ⚠️ <strong>Attention:</strong> Tous les fichiers seront automatiquement supprimés lorsque le serveur sera arrêté.
+            </div>
+            
+            {% with messages = get_flashed_messages() %}
+                {% if messages %}
+                    <div class="flash-messages">
+                        {% for message in messages %}
+                            <div class="flash-message flash-success">{{ message }}</div>
+                        {% endfor %}
+                    </div>
+                {% endif %}
+            {% endwith %}
+            
+            <form method="POST" action="/upload" enctype="multipart/form-data" id="uploadForm">
+                <div class="upload-zone" id="uploadZone" onclick="document.getElementById('fileInput').click()">
+                    <h3>📤 Glissez-déposez vos fichiers ici</h3>
+                    <p>ou cliquez pour sélectionner</p>
+                    <br>
+                    <button type="button" class="upload-btn">Choisir des fichiers</button>
+                    <input type="file" id="fileInput" name="files[]" multiple class="file-input">
+                </div>
+            </form>
+            
+            <div class="files-section">
+                <div class="files-header">
+                    <h2>📋 Fichiers partagés ({{ files|length }})</h2>
+                    {% if files %}
+                        <div class="bulk-actions">
+                            <button type="button" class="select-all-btn" onclick="toggleSelectAll()">Tout sélectionner</button>
+                            <button type="button" class="download-selected-btn" onclick="downloadSelected()">Télécharger sélection</button>
+                        </div>
+                    {% endif %}
+                </div>
+                
+                {% if files %}
+                    <form id="downloadForm" method="POST" action="/download_multiple">
+                        {% for file in files %}
+                            <div class="file-item">
+                                <input type="checkbox" name="selected_files" value="{{ file.name }}" class="file-checkbox">
+                                
+                                <div class="file-preview">
+                                    {% if file.is_image %}
+                                        <img src="/preview/{{ file.name }}" alt="{{ file.name }}" onerror="this.style.display='none'; this.nextElementSibling.style.display='block';">
+                                        <div class="file-preview-icon" style="display: none;">🖼️</div>
+                                    {% elif file.is_video %}
+                                        <video muted>
+                                            <source src="/preview/{{ file.name }}">
+                                        </video>
+                                        <div class="file-preview-icon">🎥</div>
+                                    {% else %}
+                                        <div class="file-preview-icon">📄</div>
+                                    {% endif %}
+                                </div>
+                                
+                                <div class="file-info">
+                                    <div class="file-name">{{ file.name }}</div>
+                                    <div class="file-details">
+                                        <span>{{ file.size }}</span>
+                                        <span class="file-owner">par {{ file.owner }}</span>
+                                    </div>
+                                </div>
+                                
+                                <div class="file-actions">
+                                    <a href="/download/{{ file.name }}" class="btn btn-download">⬇️ Télécharger</a>
+                                    <a href="/delete/{{ file.name }}" class="btn btn-delete" 
+                                       onclick="return confirm('Êtes-vous sûr de vouloir supprimer ce fichier ?')">🗑️ Supprimer</a>
+                                </div>
+                            </div>
+                        {% endfor %}
+                    </form>
+                {% else %}
+                    <div class="no-files">
+                        Aucun fichier partagé pour le moment.<br>
+                        Uploadez des fichiers pour commencer !
+                    </div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+    
+    <script>
+        // Gestion du dropdown des utilisateurs
+        function toggleUsersDropdown() {
+            const dropdown = document.getElementById('usersDropdown');
+            dropdown.classList.toggle('show');
+        }
+        
+        // Fermer le dropdown en cliquant ailleurs
+        document.addEventListener('click', function(event) {
+            const indicator = document.querySelector('.users-indicator');
+            const dropdown = document.getElementById('usersDropdown');
+            if (!indicator.contains(event.target)) {
+                dropdown.classList.remove('show');
+            }
+        });
+        
+        // Gestion de la sélection multiple
+        function toggleSelectAll() {
+            const checkboxes = document.querySelectorAll('input[name="selected_files"]');
+            const selectAllBtn = document.querySelector('.select-all-btn');
+            const isAllSelected = Array.from(checkboxes).every(cb => cb.checked);
+            
+            checkboxes.forEach(cb => {
+                cb.checked = !isAllSelected;
+            });
+            
+            selectAllBtn.textContent = isAllSelected ? 'Tout sélectionner' : 'Tout désélectionner';
+        }
+        
+        function downloadSelected() {
+            const checkboxes = document.querySelectorAll('input[name="selected_files"]:checked');
+            if (checkboxes.length === 0) {
+                alert('Veuillez sélectionner au moins un fichier');
+                return;
+            }
+            document.getElementById('downloadForm').submit();
+        }
+        
+        // Gestion du drag & drop
+        const uploadZone = document.getElementById('uploadZone');
+        const fileInput = document.getElementById('fileInput');
+        const uploadForm = document.getElementById('uploadForm');
+        
+        ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
+            uploadZone.addEventListener(eventName, preventDefaults, false);
+        });
+        
+        function preventDefaults(e) {
+            e.preventDefault();
+            e.stopPropagation();
+        }
+        
+        ['dragenter', 'dragover'].forEach(eventName => {
+            uploadZone.addEventListener(eventName, highlight, false);
+        });
+        
+        ['dragleave', 'drop'].forEach(eventName => {
+            uploadZone.addEventListener(eventName, unhighlight, false);
+        });
+        
+        function highlight(e) {
+            uploadZone.classList.add('dragover');
+        }
+        
+        function unhighlight(e) {
+            uploadZone.classList.remove('dragover');
+        }
+        
+        uploadZone.addEventListener('drop', handleDrop, false);
+        
+        function handleDrop(e) {
+            const dt = e.dataTransfer;
+            const files = dt.files;
+            fileInput.files = files;
+            uploadForm.submit();
+        }
+        
+        // Auto-submit lors de la sélection de fichiers
+        fileInput.addEventListener('change', function() {
+            if (this.files.length > 0) {
+                uploadForm.submit();
+            }
+        });
+        
+        // Mise à jour en temps réel
+        let lastUpdate = 0;
+        let lastFileCount = 0;
+        
+        function checkForUpdates() {
+            fetch('/api/status')
+                .then(response => response.json())
+                .then(data => {
+                    if (data.last_update > lastUpdate || data.files_count !== lastFileCount) {
+                        lastUpdate = data.last_update;
+                        lastFileCount = data.files_count;
+                        
+                        // Actualiser la page si nécessaire
+                        if (lastUpdate > 0) {
+                            location.reload();
+                        }
+                    }
+                })
+                .catch(error => console.log('Erreur lors de la vérification des mises à jour:', error));
+        }
+        
+        // Vérifier les mises à jour toutes les 3 secondes
+        setInterval(checkForUpdates, 3000);
+        
+        // Mise à jour du compteur d'utilisateurs toutes les 5 secondes
+        function updateUsersCount() {
+            fetch('/api/users')
+                .then(response => response.json())
+                .then(data => {
+                    const indicator = document.querySelector('.users-indicator span');
+                    const usersList = document.querySelector('.user-list');
+                    
+                    if (indicator && usersList) {
+                        indicator.textContent = `👥 ${data.count}`;
+                        
+                        usersList.innerHTML = '';
+                        data.users.forEach(user => {
+                            const li = document.createElement('li');
+                            li.textContent = user.name;
+                            usersList.appendChild(li);
+                        });
+                    }
+                })
+                .catch(error => console.log('Erreur lors de la mise à jour des utilisateurs:', error));
+        }
+        
+        // Mettre à jour les utilisateurs toutes les 5 secondes
+        setInterval(updateUsersCount, 5000);
+        
+        // Prévisualisation des vidéos au survol
+        document.addEventListener('DOMContentLoaded', function() {
+            const videos = document.querySelectorAll('.file-preview video');
+            videos.forEach(video => {
+                video.addEventListener('mouseenter', function() {
+                    this.play();
+                });
+                video.addEventListener('mouseleave', function() {
+                    this.pause();
+                    this.currentTime = 0;
+                });
+            });
+            
+            // Démarrer la vérification des mises à jour après le chargement de la page
+            setTimeout(checkForUpdates, 1000);
+        });
+        
+        // Notification visuelle quand quelque chose change
+        function showUpdateNotification() {
+            const notification = document.createElement('div');
+            notification.style.cssText = `
+                position: fixed;
+                top: 20px;
+                right: 20px;
+                background: #28a745;
+                color: white;
+                padding: 10px 20px;
+                border-radius: 5px;
+                z-index: 10000;
+                font-size: 14px;
+                box-shadow: 0 2px 10px rgba(0,0,0,0.2);
+                animation: slideIn 0.3s ease;
+            `;
+            notification.textContent = '🔄 Contenu mis à jour';
+            document.body.appendChild(notification);
+            
+            setTimeout(() => {
+                notification.remove();
+            }, 2000);
+        }
+        
+        // Ajouter le style d'animation
+        const style = document.createElement('style');
+        style.textContent = `
+            @keyframes slideIn {
+                from { transform: translateX(100%); opacity: 0; }
+                to { transform: translateX(0); opacity: 1; }
+            }
+        `;
+        document.head.appendChild(style);
+    </script>
+</body>
+</html>
+'''
+
+def main():
+    """Fonction principale"""
+    import argparse
+    
+    parser = argparse.ArgumentParser(description='Serveur de partage de fichiers temporaire avec utilisateurs')
+    parser.add_argument('--port', '-p', type=int, default=8080, 
+                       help='Port du serveur (défaut: 8080)')
+    parser.add_argument('--http', action='store_true', 
+                       help='Forcer HTTP au lieu de HTTPS (non recommandé pour smartphones)')
+    
+    args = parser.parse_args()
+    
+    use_https = not args.http  # HTTPS par défaut, sauf si --http spécifié
+    server = FileShareServer(port=args.port, use_https=use_https)
+    server.run()
+
+if __name__ == '__main__':
+    main()
