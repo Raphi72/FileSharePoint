@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Serveur de partage de fichiers temporaire avec WebSockets
+Permet d'uploader et télécharger des fichiers via une interface web
+Communications temps réel sans interruption des uploads
+"""
+
+import os
+import shutil
+import tempfile
+import socket
+import ssl
+import json
+import time
+import mimetypes
+import logging
+import ipaddress
+from datetime import datetime, timedelta
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from flask import Flask, request, render_template, send_file, redirect, url_for, flash, jsonify, session
+from flask_socketio import SocketIO, emit, join_room, leave_room
+from werkzeug.utils import secure_filename
+import threading
+import atexit
+import signal
+import sys
+import zipfile
+import io
+import uuid
+
+class FileShareServer:
+    def __init__(self, port=5000, use_https=False):
+        self.app = Flask(__name__)
+        self.app.secret_key = os.environ.get("SESSION_SECRET", "temporary_secret_key_for_sessions")
+        self.socketio = SocketIO(self.app, cors_allowed_origins="*", async_mode='eventlet')
+        self.port = port
+        self.use_https = use_https
+        self.upload_folder = tempfile.mkdtemp(prefix='file_share_')
+        self.cert_file = None
+        self.key_file = None
+        self.start_time = datetime.now()
+        
+        # Gestion des utilisateurs connectés
+        self.connected_users = {}  # {session_id: {'name': 'nom', 'last_seen': timestamp, 'socket_id': 'id'}}
+        self.file_owners = {}  # {filename: 'nom_utilisateur'}
+        self.active_uploads = {}  # {upload_id: {'filename': 'name', 'progress': 0, 'user': 'name'}}
+        
+        # Configuration des logs
+        self.setup_logging()
+        
+        # Configuration Flask
+        self.app.config['UPLOAD_FOLDER'] = self.upload_folder
+        self.app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024  # 500MB max
+        
+        self.log_info(f"📁 Dossier temporaire créé: {self.upload_folder}")
+        
+        # Créer certificat SSL si HTTPS activé
+        if self.use_https:
+            self.create_ssl_certificate()
+        
+        # Nettoyer à l'arrêt
+        atexit.register(self.cleanup)
+        signal.signal(signal.SIGINT, self._signal_handler)
+        signal.signal(signal.SIGTERM, self._signal_handler)
+        
+        self.setup_routes()
+        self.setup_socketio_events()
+        
+        # Thread pour nettoyer les utilisateurs inactifs
+        self.cleanup_thread = threading.Thread(target=self.cleanup_inactive_users, daemon=True)
+        self.cleanup_thread.start()
+    
+    def setup_logging(self):
+        """Configure le système de logging"""
+        self.log_messages = []
+        
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[logging.StreamHandler(sys.stdout)]
+        )
+        self.logger = logging.getLogger(__name__)
+    
+    def log_info(self, message):
+        """Ajoute un message aux logs"""
+        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        log_entry = f"[{timestamp}] {message}"
+        self.log_messages.append(log_entry)
+        print(message)
+    
+    def get_local_ip(self):
+        """Obtient l'adresse IP locale"""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("8.8.8.8", 80))
+                return s.getsockname()[0]
+        except Exception:
+            return "127.0.0.1"
+    
+    def create_ssl_certificate(self):
+        """Crée un certificat SSL auto-signé temporaire"""
+        try:
+            private_key = rsa.generate_private_key(
+                public_exponent=65537,
+                key_size=2048,
+            )
+            
+            subject = issuer = x509.Name([
+                x509.NameAttribute(NameOID.COUNTRY_NAME, "FR"),
+                x509.NameAttribute(NameOID.STATE_OR_PROVINCE_NAME, "France"),
+                x509.NameAttribute(NameOID.LOCALITY_NAME, "Local"),
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Temporary File Share"),
+                x509.NameAttribute(NameOID.COMMON_NAME, "localhost"),
+            ])
+            
+            cert = x509.CertificateBuilder().subject_name(
+                subject
+            ).issuer_name(
+                issuer
+            ).public_key(
+                private_key.public_key()
+            ).serial_number(
+                x509.random_serial_number()
+            ).not_valid_before(
+                datetime.utcnow()
+            ).not_valid_after(
+                datetime.utcnow() + timedelta(days=1)
+            ).add_extension(
+                x509.SubjectAlternativeName([
+                    x509.DNSName("localhost"),
+                    x509.DNSName("127.0.0.1"),
+                    x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")),
+                    x509.IPAddress(ipaddress.IPv4Address(self.get_local_ip())),
+                ]),
+                critical=False,
+            ).sign(private_key, hashes.SHA256())
+            
+            self.cert_file = os.path.join(self.upload_folder, 'cert.pem')
+            self.key_file = os.path.join(self.upload_folder, 'key.pem')
+            
+            with open(self.cert_file, 'wb') as f:
+                f.write(cert.public_bytes(serialization.Encoding.PEM))
+            
+            with open(self.key_file, 'wb') as f:
+                f.write(private_key.private_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PrivateFormat.PKCS8,
+                    encryption_algorithm=serialization.NoEncryption()
+                ))
+            
+            self.log_info("🔒 Certificat SSL auto-signé créé")
+            
+        except Exception as e:
+            self.log_info(f"⚠️ Erreur création certificat SSL: {e}")
+            self.use_https = False
+    
+    def setup_routes(self):
+        """Configure les routes Flask"""
+        
+        @self.app.route('/')
+        def index():
+            if 'username' not in session:
+                return redirect(url_for('login'))
+            
+            files = self.get_files_info()
+            return render_template('index.html', 
+                                 username=session['username'],
+                                 files=files,
+                                 connected_users=list(self.connected_users.values()))
+        
+        @self.app.route('/login', methods=['GET', 'POST'])
+        def login():
+            if request.method == 'POST':
+                username = request.form.get('username', '').strip()
+                if username:
+                    session['username'] = username
+                    session['user_id'] = str(uuid.uuid4())
+                    self.update_user_activity(username)
+                    return redirect(url_for('index'))
+                else:
+                    flash('Veuillez saisir un nom valide', 'error')
+            
+            return render_template('login.html')
+        
+        @self.app.route('/logout')
+        def logout():
+            if 'username' in session:
+                self.disconnect_user(session.get('user_id'))
+            session.clear()
+            return redirect(url_for('login'))
+        
+        @self.app.route('/upload', methods=['POST'])
+        def upload_file():
+            if 'username' not in session:
+                return jsonify({'error': 'Non connecté'}), 401
+            
+            if 'file' not in request.files:
+                return jsonify({'error': 'Aucun fichier sélectionné'}), 400
+            
+            file = request.files['file']
+            if file.filename == '':
+                return jsonify({'error': 'Aucun fichier sélectionné'}), 400
+            
+            if file and file.filename:
+                filename = secure_filename(file.filename)
+                if not filename:
+                    return jsonify({'error': 'Nom de fichier invalide'}), 400
+                
+                # Éviter les conflits de noms
+                counter = 1
+                original_filename = filename
+                while os.path.exists(os.path.join(self.upload_folder, filename)):
+                    name, ext = os.path.splitext(original_filename)
+                    filename = f"{name}_{counter}{ext}"
+                    counter += 1
+                
+                filepath = os.path.join(self.upload_folder, filename)
+                file.save(filepath)
+                
+                self.file_owners[filename] = session['username']
+                self.log_info(f"📁 Fichier uploadé: {filename} par {session['username']}")
+                
+                # Notifier tous les clients
+                self.socketio.emit('file_uploaded', {
+                    'filename': filename,
+                    'uploader': session['username'],
+                    'size': os.path.getsize(filepath),
+                    'files': self.get_files_info()
+                })
+                
+                return jsonify({'success': True, 'filename': filename})
+            
+            return jsonify({'error': 'Erreur lors de l\'upload'}), 500
+        
+        @self.app.route('/download/<filename>')
+        def download_file(filename):
+            if 'username' not in session:
+                return redirect(url_for('login'))
+            
+            try:
+                file_path = os.path.join(self.upload_folder, secure_filename(filename))
+                if os.path.exists(file_path):
+                    self.log_info(f"📥 Téléchargement: {filename} par {session['username']}")
+                    return send_file(file_path, as_attachment=True, download_name=filename)
+                else:
+                    flash('Fichier non trouvé', 'error')
+                    return redirect(url_for('index'))
+            except Exception as e:
+                self.log_info(f"❌ Erreur téléchargement {filename}: {e}")
+                flash('Erreur lors du téléchargement', 'error')
+                return redirect(url_for('index'))
+        
+        @self.app.route('/delete/<filename>', methods=['POST'])
+        def delete_file(filename):
+            if 'username' not in session:
+                return jsonify({'error': 'Non connecté'}), 401
+            
+            # Vérifier que l'utilisateur peut supprimer ce fichier
+            if filename in self.file_owners and self.file_owners[filename] != session['username']:
+                return jsonify({'error': 'Vous ne pouvez supprimer que vos propres fichiers'}), 403
+            
+            try:
+                file_path = os.path.join(self.upload_folder, secure_filename(filename))
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+                    if filename in self.file_owners:
+                        del self.file_owners[filename]
+                    
+                    self.log_info(f"🗑️ Fichier supprimé: {filename} par {session['username']}")
+                    
+                    # Notifier tous les clients
+                    self.socketio.emit('file_deleted', {
+                        'filename': filename,
+                        'deleter': session['username'],
+                        'files': self.get_files_info()
+                    })
+                    
+                    return jsonify({'success': True})
+                else:
+                    return jsonify({'error': 'Fichier non trouvé'}), 404
+            except Exception as e:
+                self.log_info(f"❌ Erreur suppression {filename}: {e}")
+                return jsonify({'error': 'Erreur lors de la suppression'}), 500
+        
+        @self.app.route('/api/files')
+        def api_files():
+            if 'username' not in session:
+                return jsonify({'error': 'Non connecté'}), 401
+            
+            return jsonify({
+                'files': self.get_files_info(),
+                'users': list(self.connected_users.values())
+            })
+    
+    def setup_socketio_events(self):
+        """Configure les événements WebSocket"""
+        
+        @self.socketio.on('connect')
+        def handle_connect():
+            if 'username' in session:
+                self.update_user_activity(session['username'])
+                join_room('main')
+                emit('user_connected', {
+                    'username': session['username'],
+                    'users': list(self.connected_users.values())
+                }, broadcast=True)
+                self.log_info(f"🔌 WebSocket connecté: {session['username']}")
+        
+        @self.socketio.on('disconnect')
+        def handle_disconnect():
+            if 'username' in session:
+                leave_room('main')
+                self.log_info(f"🔌 WebSocket déconnecté: {session['username']}")
+        
+        @self.socketio.on('ping')
+        def handle_ping():
+            if 'username' in session:
+                self.update_user_activity(session['username'])
+                emit('pong')
+    
+    def get_files_info(self):
+        """Récupère les informations des fichiers"""
+        files = []
+        try:
+            for filename in os.listdir(self.upload_folder):
+                if filename.endswith(('.pem', '.log')):  # Ignorer les fichiers système
+                    continue
+                
+                file_path = os.path.join(self.upload_folder, filename)
+                if os.path.isfile(file_path):
+                    stat = os.stat(file_path)
+                    files.append({
+                        'name': filename,
+                        'size': stat.st_size,
+                        'modified': datetime.fromtimestamp(stat.st_mtime).strftime('%H:%M:%S'),
+                        'owner': self.file_owners.get(filename, 'Inconnu')
+                    })
+        except Exception as e:
+            self.log_info(f"❌ Erreur lecture dossier: {e}")
+        
+        return sorted(files, key=lambda x: x['modified'], reverse=True)
+    
+    def update_user_activity(self, username):
+        """Met à jour l'activité de l'utilisateur"""
+        user_id = session.get('user_id')
+        if not user_id:
+            user_id = str(uuid.uuid4())
+            session['user_id'] = user_id
+        
+        if user_id not in self.connected_users:
+            self.log_info(f"👤 Nouvel utilisateur connecté: {username}")
+        
+        self.connected_users[user_id] = {
+            'name': username,
+            'last_seen': time.time()
+        }
+    
+    def disconnect_user(self, user_id):
+        """Déconnecte un utilisateur"""
+        if user_id and user_id in self.connected_users:
+            username = self.connected_users[user_id]['name']
+            del self.connected_users[user_id]
+            self.log_info(f"👋 Utilisateur déconnecté: {username}")
+            self.socketio.emit('user_disconnected', {
+                'username': username,
+                'users': list(self.connected_users.values())
+            }, broadcast=True)
+    
+    def cleanup_inactive_users(self):
+        """Nettoie les utilisateurs inactifs"""
+        while True:
+            time.sleep(30)
+            current_time = time.time()
+            inactive_users = []
+            
+            for user_id, user_data in self.connected_users.items():
+                if current_time - user_data['last_seen'] > 300:  # 5 minutes
+                    inactive_users.append(user_id)
+            
+            for user_id in inactive_users:
+                self.disconnect_user(user_id)
+    
+    def save_logs_to_file(self):
+        """Sauvegarde les logs dans un fichier"""
+        try:
+            downloads_folder = os.path.join(os.path.expanduser("~"), "Downloads")
+            if not os.path.exists(downloads_folder):
+                downloads_folder = os.path.join(os.path.expanduser("~"), "Téléchargements")
+            if not os.path.exists(downloads_folder):
+                downloads_folder = os.path.expanduser("~")
+            
+            end_time = datetime.now().strftime('%Y%m%d_%H%M%S')
+            filename = f"fileshare_log_{end_time}.txt"
+            filepath = os.path.join(downloads_folder, filename)
+            
+            session_duration = datetime.now() - self.start_time
+            total_files = len(self.file_owners)
+            max_users = len(self.connected_users)
+            
+            with open(filepath, 'w', encoding='utf-8') as f:
+                f.write("="*60 + "\n")
+                f.write("LOG DU SERVEUR DE PARTAGE TEMPORAIRE\n")
+                f.write("="*60 + "\n")
+                f.write(f"Démarrage: {self.start_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"Arrêt: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"Durée: {session_duration}\n")
+                f.write(f"Port: {self.port}\n")
+                f.write(f"Protocole: {'HTTPS' if self.use_https else 'HTTP'}\n")
+                f.write(f"Fichiers uploadés: {total_files}\n")
+                f.write(f"Utilisateurs connectés: {max_users}\n")
+                f.write("="*60 + "\n\n")
+                
+                for log_message in self.log_messages:
+                    f.write(log_message + "\n")
+            
+            self.log_info(f"📄 Logs sauvegardés: {filepath}")
+            
+        except Exception as e:
+            print(f"❌ Erreur sauvegarde logs: {e}")
+    
+    def _signal_handler(self, signum, frame):
+        """Gestionnaire de signaux"""
+        self.log_info("\n🛑 Arrêt du serveur demandé")
+        self.save_logs_to_file()
+        self.cleanup()
+        sys.exit(0)
+    
+    def cleanup(self):
+        """Nettoie les ressources temporaires"""
+        try:
+            if os.path.exists(self.upload_folder):
+                shutil.rmtree(self.upload_folder)
+                self.log_info(f"🧹 Dossier temporaire supprimé: {self.upload_folder}")
+        except Exception as e:
+            print(f"❌ Erreur nettoyage: {e}")
+    
+    def run(self):
+        """Lance le serveur"""
+        local_ip = self.get_local_ip()
+        protocol = "https" if self.use_https else "http"
+        
+        self.log_info("🚀 Serveur de partage de fichiers temporaire avec WebSockets")
+        self.log_info("=" * 60)
+        self.log_info(f"📍 Accès local: {protocol}://127.0.0.1:{self.port}")
+        self.log_info(f"🌐 Accès réseau: {protocol}://{local_ip}:{self.port}")
+        self.log_info("=" * 60)
+        
+        print("🚀 Serveur de partage de fichiers temporaire avec WebSockets")
+        print("=" * 60)
+        print(f"📍 Accès local: {protocol}://127.0.0.1:{self.port}")
+        print(f"🌐 Accès réseau: {protocol}://{local_ip}:{self.port}")
+        print("=" * 60)
+        print("📱 Utilisez l'une de ces adresses sur votre smartphone/autres appareils")
+        if self.use_https:
+            print("🔒 HTTPS activé - acceptez le certificat auto-signé")
+        print("👥 Chaque utilisateur doit saisir son nom à la première connexion")
+        print("🔄 Interface avec actualisation en temps réel via WebSockets")
+        print("⚠️  ATTENTION: Tous les fichiers seront supprimés à l'arrêt!")
+        print("📝 Les logs seront sauvegardés dans vos Téléchargements")
+        print("🛑 Appuyez sur Ctrl+C pour arrêter le serveur")
+        print("=" * 60)
+        
+        try:
+            if self.use_https and self.cert_file and self.key_file:
+                self.socketio.run(
+                    self.app,
+                    host='0.0.0.0',
+                    port=self.port,
+                    debug=False,
+                    certfile=self.cert_file,
+                    keyfile=self.key_file,
+                    use_reloader=False,
+                    log_output=False
+                )
+            else:
+                self.socketio.run(
+                    self.app,
+                    host='0.0.0.0',
+                    port=self.port,
+                    debug=False,
+                    use_reloader=False,
+                    log_output=False
+                )
+        except KeyboardInterrupt:
+            self.log_info("🛑 Arrêt par Ctrl+C")
+            self.save_logs_to_file()
+            self.cleanup()
+        except Exception as e:
+            error_msg = f"❌ Erreur serveur: {e}"
+            print(error_msg)
+            self.log_info(error_msg)
+            self.save_logs_to_file()
+            self.cleanup()
+
+if __name__ == '__main__':
+    import argparse
+    
+    parser = argparse.ArgumentParser(description='Serveur de partage temporaire')
+    parser.add_argument('--port', type=int, default=5000, help='Port du serveur (défaut: 5000)')
+    parser.add_argument('--https', action='store_true', help='Activer HTTPS')
+    
+    args = parser.parse_args()
+    
+    server = FileShareServer(port=args.port, use_https=args.https)
+    server.run()
