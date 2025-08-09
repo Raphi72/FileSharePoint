@@ -30,6 +30,9 @@ class FileShareClient {
             console.log('WebSocket connecté');
             this.updateConnectionStatus(true);
             this.reconnectAttempts = 0;
+            
+            // Envoyer l'authentification si l'utilisateur est connecté
+            this.sendAuthentication();
         });
         
         this.socket.on('disconnect', () => {
@@ -50,8 +53,19 @@ class FileShareClient {
         });
         
         this.socket.on('user_disconnected', (data) => {
+            // Affichage de la notification de déconnexion
             this.showToast(`${data.username} s'est déconnecté`, 'info');
+            
+            // Mise à jour de la liste des utilisateurs
             this.updateUsersList(data.users);
+            
+            // Mise à jour du compteur si fourni par le serveur
+            if (data.total_users !== undefined) {
+                const usersCount = document.getElementById('users-count');
+                if (usersCount) {
+                    usersCount.textContent = data.total_users;
+                }
+            }
         });
         
         this.socket.on('file_uploaded', (data) => {
@@ -109,6 +123,18 @@ class FileShareClient {
         }
     }
     
+    sendAuthentication() {
+        // Vérifier si on est sur la page principale (pas login)
+        const usernameElement = document.querySelector('strong');
+        if (usernameElement && usernameElement.textContent) {
+            const username = usernameElement.textContent;
+            if (username && username !== '') {
+                console.log('Envoi authentification WebSocket:', username);
+                this.socket.emit('authenticate', { username: username });
+            }
+        }
+    }
+    
     updateUsersList(users) {
         const usersList = document.getElementById('users-list');
         const noUsers = document.getElementById('no-users');
@@ -139,6 +165,9 @@ class FileShareClient {
         const filesCount = document.getElementById('files-count');
         
         this.currentFiles = files; // Sauvegarder pour les opérations futures
+        
+        // Calculer la taille totale des fichiers
+        this.updateTotalSize(files);
         
         if (filesList && filesCount) {
             filesCount.textContent = files.length;
@@ -322,11 +351,19 @@ class FileShareClient {
             return;
         }
         
+        // Calculer la taille totale des fichiers sélectionnés
+        const totalSize = Array.from(files).reduce((total, file) => total + file.size, 0);
+        const totalSizeMB = (totalSize / 1024 / 1024).toFixed(1);
+        
         selectedFilesDiv.style.display = 'block';
         selectedFilesDiv.innerHTML = `
             <div class="small text-muted mb-2">
                 <i class="fas fa-files me-1"></i>
                 ${files.length} fichier${files.length > 1 ? 's' : ''} sélectionné${files.length > 1 ? 's' : ''}:
+                <span class="badge bg-info ms-2">
+                    <i class="fas fa-weight me-1"></i>
+                    Taille totale: ${totalSizeMB} MB
+                </span>
             </div>
             <div class="d-flex flex-wrap gap-1">
                 ${Array.from(files).map(file => `
@@ -528,7 +565,15 @@ class FileShareClient {
                 const url = window.URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url;
-                a.download = `fichiers_partages_${new Date().toISOString().slice(0,10)}.zip`;
+                // Générer un nom avec date et heure (format: YYYYMMDD_HHMMSS)
+                const now = new Date();
+                const dateStr = now.getFullYear().toString() + 
+                               (now.getMonth() + 1).toString().padStart(2, '0') + 
+                               now.getDate().toString().padStart(2, '0') + '_' +
+                               now.getHours().toString().padStart(2, '0') + 
+                               now.getMinutes().toString().padStart(2, '0') + 
+                               now.getSeconds().toString().padStart(2, '0');
+                a.download = `fichiers_partages_${dateStr}.zip`;
                 document.body.appendChild(a);
                 a.click();
                 window.URL.revokeObjectURL(url);
@@ -625,6 +670,15 @@ class FileShareClient {
         modal.show();
     }
     
+    updateTotalSize(files) {
+        const totalSizeElement = document.getElementById('total-size');
+        if (totalSizeElement) {
+            const totalSize = files.reduce((total, file) => total + file.size, 0);
+            const totalSizeMB = (totalSize / 1024 / 1024).toFixed(1);
+            totalSizeElement.textContent = `${totalSizeMB} MB`;
+        }
+    }
+    
     updateActiveUploads(delta) {
         const activeUploadsElement = document.getElementById('active-uploads');
         if (activeUploadsElement) {
@@ -658,9 +712,24 @@ class FileShareClient {
         }
     }
     
+    playNotificationSound() {
+        try {
+            const audio = new Audio('/static/notifcation_sound.mp3');
+            audio.volume = 0.5; // Volume à 50%
+            audio.play().catch(error => {
+                console.log('Erreur lecture audio:', error);
+            });
+        } catch (error) {
+            console.log('Erreur création audio:', error);
+        }
+    }
+    
     showToast(message, type = 'info') {
         const toastContainer = document.getElementById('toast-container');
         if (!toastContainer) return;
+        
+        // Jouer le son de notification
+        this.playNotificationSound();
         
         const toastId = 'toast-' + Date.now();
         const iconMap = {
@@ -727,6 +796,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     
     fileShareClient = new FileShareClient();
+    
+    // Initialiser la taille totale avec les fichiers existants
+    const filesData = window.filesData || [];
+    if (filesData.length > 0) {
+        fileShareClient.updateTotalSize(filesData);
+    }
 });
 
 // Nettoyage à la fermeture

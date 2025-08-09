@@ -36,7 +36,19 @@ class FileShareServer:
     def __init__(self, port=5000, use_https=False):
         self.app = Flask(__name__)
         self.app.secret_key = os.environ.get("SESSION_SECRET", "temporary_secret_key_for_sessions")
-        self.socketio = SocketIO(self.app, cors_allowed_origins="*", async_mode='threading')
+        # Configuration des sessions pour qu'elles expirent plus rapidement
+        self.app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=1)  # 1 heure max
+        self.socketio = SocketIO(
+            self.app, 
+            cors_allowed_origins="*", 
+            async_mode='threading',
+            logger=False,
+            engineio_logger=False,
+            ping_timeout=30,
+            ping_interval=10,
+            allow_upgrades=False,
+            transports=['polling', 'websocket']
+        )
         self.port = port
         self.use_https = use_https
         self.upload_folder = tempfile.mkdtemp(prefix='file_share_')
@@ -48,6 +60,7 @@ class FileShareServer:
         self.connected_users = {}  # {session_id: {'name': 'nom', 'last_seen': timestamp, 'socket_id': 'id'}}
         self.file_owners = {}  # {filename: 'nom_utilisateur'}
         self.active_uploads = {}  # {upload_id: {'filename': 'name', 'progress': 0, 'user': 'name'}}
+        self.disconnection_history = []  # Historique des déconnexions pour les logs experts
         
         # Configuration des logs
         self.setup_logging()
@@ -69,6 +82,7 @@ class FileShareServer:
         
         self.setup_routes()
         self.setup_socketio_events()
+        self.setup_error_handlers()
         
         # Thread pour nettoyer les utilisateurs inactifs
         self.cleanup_thread = threading.Thread(target=self.cleanup_inactive_users, daemon=True)
@@ -180,6 +194,16 @@ class FileShareServer:
                     session['username'] = username
                     session['user_id'] = str(uuid.uuid4())
                     self.update_user_activity(username)
+                    
+                    # Émettre la connexion à tous les clients
+                    try:
+                        self.socketio.emit('user_connected', {
+                            'username': username,
+                            'users': list(self.connected_users.values())
+                        })
+                    except Exception as e:
+                        self.log_info(f"❌ Erreur notification connexion: {e}")
+                    
                     return redirect(url_for('index'))
                 else:
                     flash('Veuillez saisir un nom valide', 'error')
@@ -188,10 +212,43 @@ class FileShareServer:
         
         @self.app.route('/logout')
         def logout():
-            if 'username' in session:
-                self.disconnect_user(session.get('user_id'))
+            """Route de déconnexion - Version Expert"""
+            username = None
+            try:
+                if 'username' in session:
+                    username = session.get('username')
+                    
+                    # Déconnecter l'utilisateur (gère l'affichage console et l'historique)
+                    disconnect_success = self.disconnect_user(username)
+                    
+                    if disconnect_success:
+                        # Notifier tous les autres clients de la déconnexion
+                        self.socketio.emit('user_disconnected', {
+                            'username': username,
+                            'users': list(self.connected_users.values()),
+                            'total_users': len(self.connected_users)
+                        })
+                    
+                # Nettoyer la session complètement
+                session.clear()
+                response = redirect(url_for('login'))
+                response.delete_cookie('session')
+                
+                return response
+                
+            except Exception as e:
+                print(f"❌ Erreur critique lors de la déconnexion de {username or 'utilisateur inconnu'}: {e}")
+                # Forcer le nettoyage en cas d'erreur
+                session.clear()
+                return redirect(url_for('login'))
+        
+        @self.app.route('/clear-session')
+        def clear_session():
+            """Route pour forcer le nettoyage des sessions (debug)"""
             session.clear()
-            return redirect(url_for('login'))
+            response = redirect(url_for('login'))
+            response.delete_cookie('session')
+            return response
         
         @self.app.route('/upload', methods=['POST'])
         def upload_file():
@@ -227,10 +284,15 @@ class FileShareServer:
                         
                         self.file_owners[filename] = session['username']
                         uploaded_files.append(filename)
-                        self.log_info(f"📁 Fichier uploadé: {filename} par {session['username']}")
+                        self.log_info(f"📁 {session['username']} a uploadé: {filename}")
                         
                     except Exception as e:
-                        errors.append(f"Erreur {file.filename}: {str(e)}")
+                        # Ignorer les erreurs de connexion interrompue
+                        if "ConnectionAbortedError" in str(e) or "WinError 10053" in str(e):
+                            self.log_info("ℹ️ Connexion interrompue pendant l'upload (normal)")
+                            errors.append(f"Connexion interrompue pour {file.filename}")
+                        else:
+                            errors.append(f"Erreur {file.filename}: {str(e)}")
             
             if uploaded_files:
                 # Notifier tous les clients
@@ -238,7 +300,7 @@ class FileShareServer:
                     'files': uploaded_files,
                     'uploader': session['username'],
                     'all_files': self.get_files_info()
-                })
+                }, to='main')
                 
                 result = {'success': True, 'uploaded': len(uploaded_files)}
                 if errors:
@@ -255,15 +317,20 @@ class FileShareServer:
             try:
                 file_path = os.path.join(self.upload_folder, secure_filename(filename))
                 if os.path.exists(file_path):
-                    self.log_info(f"📥 Téléchargement: {filename} par {session['username']}")
+                    self.log_info(f"📥 {session['username']} a téléchargé: {filename}")
                     return send_file(file_path, as_attachment=True, download_name=filename)
                 else:
                     flash('Fichier non trouvé', 'error')
                     return redirect(url_for('index'))
             except Exception as e:
-                self.log_info(f"❌ Erreur téléchargement {filename}: {e}")
-                flash('Erreur lors du téléchargement', 'error')
-                return redirect(url_for('index'))
+                # Gérer spécifiquement les erreurs de connexion interrompue
+                if "ConnectionAbortedError" in str(e) or "WinError 10053" in str(e):
+                    self.log_info("ℹ️ Connexion interrompue pendant le téléchargement (normal)")
+                    return jsonify({'error': 'Connexion interrompue'}), 499
+                else:
+                    self.log_info(f"❌ Erreur téléchargement {filename}: {e}")
+                    flash('Erreur lors du téléchargement', 'error')
+                    return redirect(url_for('index'))
         
         @self.app.route('/delete/<filename>', methods=['POST'])
         def delete_file(filename):
@@ -281,14 +348,14 @@ class FileShareServer:
                     if filename in self.file_owners:
                         del self.file_owners[filename]
                     
-                    self.log_info(f"🗑️ Fichier supprimé: {filename} par {session['username']}")
+                    self.log_info(f"🗑️ {session['username']} a supprimé: {filename}")
                     
                     # Notifier tous les clients
                     self.socketio.emit('file_deleted', {
                         'filename': filename,
                         'deleter': session['username'],
                         'files': self.get_files_info()
-                    })
+                    }, to='main')
                     
                     return jsonify({'success': True})
                 else:
@@ -323,7 +390,7 @@ class FileShareServer:
                 memory_file.seek(0)
                 
                 zip_name = f"fichiers_partages_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
-                self.log_info(f"📦 Téléchargement multiple: {len(filenames)} fichiers par {session['username']}")
+                self.log_info(f"📦 {session['username']} a téléchargé {len(filenames)} fichiers en ZIP")
                 
                 return send_file(
                     memory_file,
@@ -333,8 +400,13 @@ class FileShareServer:
                 )
                 
             except Exception as e:
-                self.log_info(f"❌ Erreur téléchargement multiple: {e}")
-                return jsonify({'error': 'Erreur lors de la création du zip'}), 500
+                # Ignorer les erreurs de connexion interrompue
+                if "ConnectionAbortedError" in str(e) or "WinError 10053" in str(e):
+                    self.log_info("ℹ️ Connexion interrompue par le client (normal)")
+                    return jsonify({'error': 'Connexion interrompue'}), 499
+                else:
+                    self.log_info(f"❌ Erreur téléchargement multiple: {e}")
+                    return jsonify({'error': 'Erreur lors de la création du zip'}), 500
         
         @self.app.route('/preview/<filename>')
         def preview_file(filename):
@@ -383,31 +455,55 @@ class FileShareServer:
                 'users': list(self.connected_users.values())
             })
     
+    def setup_error_handlers(self):
+        """Configure les gestionnaires d'erreurs"""
+        
+        @self.app.errorhandler(404)
+        def not_found(error):
+            return jsonify({'error': 'Page non trouvée'}), 404
+        
+        @self.app.errorhandler(500)
+        def internal_error(error):
+            return jsonify({'error': 'Erreur interne du serveur'}), 500
+        
+        @self.app.errorhandler(Exception)
+        def handle_exception(error):
+            # Ignorer les erreurs de connexion interrompue
+            if "ConnectionAbortedError" in str(error) or "WinError 10053" in str(error):
+                return jsonify({'error': 'Connexion interrompue'}), 499
+            else:
+                self.log_info(f"❌ Exception non gérée: {error}")
+                return jsonify({'error': 'Erreur inattendue'}), 500
+    
     def setup_socketio_events(self):
         """Configure les événements WebSocket"""
         
         @self.socketio.on('connect')
         def handle_connect():
-            if 'username' in session:
-                self.update_user_activity(session['username'])
-                join_room('main')
-                emit('user_connected', {
-                    'username': session['username'],
-                    'users': list(self.connected_users.values())
-                }, broadcast=True)
-                self.log_info(f"🔌 WebSocket connecté: {session['username']}")
+            # Connexion WebSocket - pas de log pour éviter les conflits
+            return True
         
         @self.socketio.on('disconnect')
         def handle_disconnect():
-            if 'username' in session:
-                leave_room('main')
-                self.log_info(f"🔌 WebSocket déconnecté: {session['username']}")
+            # Déconnexion WebSocket - pas de log pour éviter les conflits
+            pass
         
         @self.socketio.on('ping')
         def handle_ping():
-            if 'username' in session:
-                self.update_user_activity(session['username'])
-                emit('pong')
+            # Répondre au ping sans accéder à la session
+            emit('pong')
+        
+        @self.socketio.on('authenticate')
+        def handle_authenticate(data):
+            """Événement pour authentifier un utilisateur via WebSocket"""
+            username = data.get('username')
+            if username:
+                self.update_user_activity(username)
+                join_room('main')
+                emit('user_connected', {
+                    'username': username,
+                    'users': list(self.connected_users.values())
+                }, to='main')
     
     def get_files_info(self):
         """Récupère les informations des fichiers avec type et prévisualisation"""
@@ -458,29 +554,60 @@ class FileShareServer:
     
     def update_user_activity(self, username):
         """Met à jour l'activité de l'utilisateur"""
-        user_id = session.get('user_id')
-        if not user_id:
-            user_id = str(uuid.uuid4())
-            session['user_id'] = user_id
-        
-        if user_id not in self.connected_users:
-            self.log_info(f"👤 Nouvel utilisateur connecté: {username}")
-        
-        self.connected_users[user_id] = {
-            'name': username,
-            'last_seen': time.time()
-        }
+        try:
+            # Vérifier si l'utilisateur existe déjà
+            user_exists = any(user_data['name'] == username for user_data in self.connected_users.values())
+            
+            if not user_exists:
+                # Créer un ID unique basé sur le nom d'utilisateur
+                user_id = f"user_{username}"
+                
+                # Ajouter le nouvel utilisateur
+                self.connected_users[user_id] = {
+                    'name': username,
+                    'last_seen': time.time()
+                }
+                self.log_info(f"✅ {username} s'est connecté")
+            else:
+                # Mettre à jour l'activité
+                for user_id, user_data in self.connected_users.items():
+                    if user_data['name'] == username:
+                        user_data['last_seen'] = time.time()
+                        break
+                
+        except Exception as e:
+            self.log_info(f"❌ Erreur connexion {username}: {e}")
     
-    def disconnect_user(self, user_id):
-        """Déconnecte un utilisateur"""
-        if user_id and user_id in self.connected_users:
-            username = self.connected_users[user_id]['name']
-            del self.connected_users[user_id]
-            self.log_info(f"👋 Utilisateur déconnecté: {username}")
-            self.socketio.emit('user_disconnected', {
-                'username': username,
-                'users': list(self.connected_users.values())
-            }, broadcast=True)
+    def disconnect_user(self, username):
+        """Déconnecte un utilisateur par son nom - Version Expert"""
+        try:
+            # Chercher l'utilisateur à supprimer
+            user_id_to_remove = None
+            for user_id, user_data in self.connected_users.items():
+                if user_data['name'] == username:
+                    user_id_to_remove = user_id
+                    break
+            
+            if user_id_to_remove and user_id_to_remove in self.connected_users:
+                # Supprimer l'utilisateur
+                del self.connected_users[user_id_to_remove]
+                
+                # Log simple pour la console
+                print(f"👋 {username} déconnecté")
+                
+                # Ajouter à l'historique des déconnexions pour les logs finaux
+                self.disconnection_history.append({
+                    'username': username,
+                    'timestamp': datetime.now(),
+                    'remaining_users': len(self.connected_users)
+                })
+                
+                return True
+            else:
+                return False
+        except Exception as e:
+            print(f"❌ Erreur déconnexion {username}: {e}")
+            return False
     
     def cleanup_inactive_users(self):
         """Nettoie les utilisateurs inactifs"""
@@ -491,45 +618,60 @@ class FileShareServer:
             
             for user_id, user_data in self.connected_users.items():
                 if current_time - user_data['last_seen'] > 300:  # 5 minutes
-                    inactive_users.append(user_id)
+                    inactive_users.append(user_data['name'])  # Utiliser le nom au lieu de l'ID
             
-            for user_id in inactive_users:
-                self.disconnect_user(user_id)
+            for username in inactive_users:
+                self.disconnect_user(username)
     
     def save_logs_to_file(self):
-        """Sauvegarde les logs dans un fichier"""
+        """Sauvegarde les logs dans un fichier - Version Expert"""
         try:
-            downloads_folder = os.path.join(os.path.expanduser("~"), "Downloads")
-            if not os.path.exists(downloads_folder):
-                downloads_folder = os.path.join(os.path.expanduser("~"), "Téléchargements")
-            if not os.path.exists(downloads_folder):
-                downloads_folder = os.path.expanduser("~")
+            # Créer le dossier log dans le projet
+            log_folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "log")
+            if not os.path.exists(log_folder):
+                os.makedirs(log_folder)
             
             end_time = datetime.now().strftime('%Y%m%d_%H%M%S')
             filename = f"fileshare_log_{end_time}.txt"
-            filepath = os.path.join(downloads_folder, filename)
+            filepath = os.path.join(log_folder, filename)
             
             session_duration = datetime.now() - self.start_time
             total_files = len(self.file_owners)
-            max_users = len(self.connected_users)
+            current_users = len(self.connected_users)
+            
+            # Calculer les statistiques de déconnexion
+            total_disconnections = len(self.disconnection_history)
             
             with open(filepath, 'w', encoding='utf-8') as f:
                 f.write("="*60 + "\n")
-                f.write("LOG DU SERVEUR DE PARTAGE TEMPORAIRE\n")
+                f.write("LOG DU SERVEUR DE PARTAGE TEMPORAIRE - VERSION EXPERT\n")
                 f.write("="*60 + "\n")
                 f.write(f"Démarrage: {self.start_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
                 f.write(f"Arrêt: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-                f.write(f"Durée: {session_duration}\n")
+                f.write(f"Durée de session: {session_duration}\n")
                 f.write(f"Port: {self.port}\n")
                 f.write(f"Protocole: {'HTTPS' if self.use_https else 'HTTP'}\n")
                 f.write(f"Fichiers uploadés: {total_files}\n")
-                f.write(f"Utilisateurs connectés: {max_users}\n")
+                f.write(f"Utilisateurs encore connectés: {current_users}\n")
+                f.write(f"Total déconnexions: {total_disconnections}\n")
                 f.write("="*60 + "\n\n")
                 
+                # Section des déconnexions
+                if self.disconnection_history:
+                    f.write("HISTORIQUE DES DÉCONNEXIONS:\n")
+                    f.write("-" * 40 + "\n")
+                    for disconnect in self.disconnection_history:
+                        f.write(f"👋 {disconnect['username']} - {disconnect['timestamp'].strftime('%H:%M:%S')} ")
+                        f.write(f"(restait {disconnect['remaining_users']} utilisateur(s))\n")
+                    f.write("\n")
+                
+                # Section des logs généraux
+                f.write("LOGS DE SESSION:\n")
+                f.write("-" * 40 + "\n")
                 for log_message in self.log_messages:
                     f.write(log_message + "\n")
             
-            self.log_info(f"📄 Logs sauvegardés: {filepath}")
+            print(f"📄 Logs sauvegardés: {filepath}")
             
         except Exception as e:
             print(f"❌ Erreur sauvegarde logs: {e}")
@@ -555,11 +697,16 @@ class FileShareServer:
         local_ip = self.get_local_ip()
         protocol = "https" if self.use_https else "http"
         
-        self.log_info("🚀 Serveur de partage de fichiers temporaire avec WebSockets")
-        self.log_info("=" * 60)
-        self.log_info(f"📍 Accès local: {protocol}://127.0.0.1:{self.port}")
-        self.log_info(f"🌐 Accès réseau: {protocol}://{local_ip}:{self.port}")
-        self.log_info("=" * 60)
+        self.log_info(f"🚀 Serveur démarré sur {protocol}://{local_ip}:{self.port}")
+        
+        # Configuration pour ignorer les erreurs de connexion interrompue
+        import socket
+        socket.setdefaulttimeout(30)
+        
+        # Désactiver les logs Werkzeug pour éviter les conflits
+        import logging
+        logging.getLogger('werkzeug').setLevel(logging.ERROR)
+        logging.getLogger('werkzeug').disabled = True
         
         print("🚀 Serveur de partage de fichiers temporaire avec WebSockets")
         print("=" * 60)
@@ -572,7 +719,7 @@ class FileShareServer:
         print("👥 Chaque utilisateur doit saisir son nom à la première connexion")
         print("🔄 Interface avec actualisation en temps réel via WebSockets")
         print("⚠️  ATTENTION: Tous les fichiers seront supprimés à l'arrêt!")
-        print("📝 Les logs seront sauvegardés dans vos Téléchargements")
+        print("📝 Les logs seront sauvegardés dans le dossier 'log' du projet")
         print("🛑 Appuyez sur Ctrl+C pour arrêter le serveur")
         print("=" * 60)
         
@@ -595,7 +742,8 @@ class FileShareServer:
                     port=self.port,
                     debug=False,
                     use_reloader=False,
-                    log_output=False
+                    log_output=False,
+                    allow_unsafe_werkzeug=True
                 )
         except KeyboardInterrupt:
             self.log_info("🛑 Arrêt par Ctrl+C")
